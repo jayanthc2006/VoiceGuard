@@ -1,0 +1,653 @@
+"""Continuous sequence auditing service with fail-closed and monotonic guarantees."""
+
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from voiceguard.config import Settings
+from voiceguard.db.models import AuditFinding, AuditRun, CallEvent, CallSession, PolicyVersion
+from voiceguard.domain import Actor, Decision, EventType, ProcessingStatus, Severity
+from voiceguard.policy import (
+    FailClosedPolicyCoordinator,
+    PolicyContext,
+    RuleFinding,
+    resolve_policy_version,
+)
+from voiceguard.services.metrics import MetricsCollector
+
+
+class CallSessionNotFoundError(Exception):
+    """Raised when reconciliation targets a call that does not exist."""
+
+
+class GAP_POLICY_UNAVAILABLE(RuntimeError):
+    """Raised when no active policy version exists to anchor a gap finding."""
+
+    message = "No active policy version is available to anchor a CTX-GAP-001 finding."
+
+
+GAP_RULE_ID = "CTX-GAP-001"
+
+# Reconcile outcomes reported by `AuditCoordinator.reconcile_gap`.
+GAP_STATUS_NO_GAP = "NO_GAP"
+GAP_STATUS_NOT_EXPIRED = "NOT_EXPIRED"
+GAP_STATUS_ALREADY_RECONCILED = "ALREADY_RECONCILED"
+GAP_STATUS_RECONCILED = "RECONCILED"
+# An earlier stored sequence exists but is not EVALUATED (PENDING/FAILED): reconciliation
+# must not treat a later hole as an abandoned gap until the prefix itself resolves.
+GAP_STATUS_PREFIX_NOT_READY = "PREFIX_NOT_READY"
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Normalize a stored timestamp to timezone-aware UTC.
+
+    SQLite does not preserve offsets for `DateTime(timezone=True)`; PostgreSQL does.
+    Server timestamps are always written as UTC, so attaching UTC is lossless.
+    """
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+@dataclass(frozen=True)
+class GapReconciliationResult:
+    """Outcome of a single abandoned-gap reconciliation attempt (server-authoritative)."""
+
+    status: str
+    external_call_id: str
+    missing_sequence: int | None = None
+    earliest_blocked_event_id: UUID | None = None
+    first_blocked_created_at: datetime | None = None
+    idle_seconds: float | None = None
+    gap_timeout_seconds: int = 0
+    call_decision: Decision = Decision.ALLOW
+    event_left_pending: bool = False
+    # `call_decision` above is a severity ACCUMULATOR, not an authorization verdict.
+    # It defaults to ALLOW and rises as events are evaluated; `authorization` is a
+    # derived, non-persisted verdict that stays UNDECIDED until the call is finalised.
+    events_evaluated: int = 0
+    authorization: str = "UNDECIDED"
+
+
+class AuditCoordinator:
+    """Evaluates call events in sequence order and persists traceable findings."""
+
+    @staticmethod
+    def _authorization(session: Session, call_session: CallSession) -> dict[str, object]:
+        """Derive a truthful authorization signal from the severity accumulator.
+
+        `CallSession.highest_decision` is a monotonic severity accumulator whose
+        default is ALLOW, so a partially evaluated call would otherwise report ALLOW.
+        Authorization therefore stays `UNDECIDED` until the whole call is durably
+        finalised. It may equal `highest_decision` only when ALL of the following hold:
+
+        1. `CallSession.status == "ENDED"` (a `call_ended` event was evaluated);
+        2. every persisted `CallEvent` for the call is `EVALUATED`;
+        3. no `PENDING` or `FAILED` events remain;
+        4. the sequence is contiguous (`0..max`, no gaps);
+        5. the highest-sequence stored event is itself an `EVALUATED` `call_ended`
+           (defense in depth: nothing may follow the terminal event).
+
+        This helper only *reports* the distinction; it does not change the
+        accumulator, the column default, the enum, migrations, or merge semantics.
+        """
+        rows = session.execute(
+            select(
+                CallEvent.sequence_number,
+                CallEvent.processing_status,
+                CallEvent.event_type,
+            ).where(CallEvent.call_session_id == call_session.id)
+        ).all()
+        evaluated = sum(
+            1 for _seq, status, _etype in rows if status == ProcessingStatus.EVALUATED.value
+        )
+        all_evaluated = bool(rows) and all(
+            status == ProcessingStatus.EVALUATED.value for _seq, status, _etype in rows
+        )
+        contiguous = all_evaluated and sorted(seq for seq, _, _ in rows) == list(range(len(rows)))
+        ended = call_session.status == "ENDED"
+        last_seq, last_status, last_event_type = max(
+            rows, key=lambda row: row[0], default=(None, None, None)
+        )
+        terminal_is_call_ended = (
+            last_event_type == EventType.CALL_ENDED.value
+            and last_status == ProcessingStatus.EVALUATED.value
+        )
+        is_finalized = ended and all_evaluated and contiguous and terminal_is_call_ended
+        return {
+            "events_evaluated": evaluated,
+            "authorization": call_session.highest_decision if is_finalized else "UNDECIDED",
+        }
+
+    def __init__(
+        self,
+        settings: Settings,
+        policy_coordinator: FailClosedPolicyCoordinator,
+        metrics: MetricsCollector,
+    ) -> None:
+        self.settings = settings
+        self.policy_coordinator = policy_coordinator
+        self.metrics = metrics
+
+    def evaluate_event(
+        self,
+        session: Session,
+        call_session: CallSession,
+        event: CallEvent,
+        *,
+        allow_contextual: bool = True,
+    ) -> tuple[Decision, list[AuditFinding]]:
+        """Evaluate a single event against active policy and persist findings monotonically."""
+        start = time.perf_counter()
+        policy: PolicyVersion | None = resolve_policy_version(session, self.settings)
+
+        history_rows = session.scalars(
+            select(CallEvent)
+            .where(
+                CallEvent.call_session_id == call_session.id,
+                CallEvent.sequence_number < event.sequence_number,
+            )
+            .order_by(CallEvent.sequence_number.asc())
+        ).all()
+        history = tuple(
+            {
+                "sequence_number": row.sequence_number,
+                "event_type": row.event_type,
+                "actor": row.actor,
+                "payload": row.payload_json,
+                "event_decision": row.event_decision,
+            }
+            for row in history_rows
+        )
+
+        context = PolicyContext(
+            external_call_id=event.external_call_id,
+            sequence_number=event.sequence_number,
+            event_type=EventType(event.event_type),
+            actor=Actor(event.actor),
+            payload=event.payload_json,
+            history=history,
+        )
+
+        try:
+            if allow_contextual:
+                result = self.policy_coordinator.evaluate(context, policy)
+            else:
+                result = self._evaluate_deterministic_only(context, policy)
+
+            persisted_findings = self._persist_findings(
+                session=session,
+                call_session=call_session,
+                event=event,
+                policy=policy,
+                rule_findings=result.findings,
+            )
+
+            if allow_contextual:
+                merged_event_decision = Decision.merge(
+                    event.event_decision or Decision.ALLOW.value,
+                    result.decision,
+                )
+                event.event_decision = merged_event_decision.value
+                event.processing_status = ProcessingStatus.EVALUATED.value
+                event.last_error = None
+                run_decision = merged_event_decision
+                # Only fully evaluated events may raise the call-level decision, so an
+                # unevaluated event can never authorize a call prematurely.
+                call_session.highest_decision = Decision.merge(
+                    call_session.highest_decision,
+                    result.decision,
+                ).value
+            else:
+                # Out-of-order deterministic pre-check: record DENY/REVIEW immediately,
+                # but never mark an unevaluated event (or the call) as ALLOW before the
+                # sequence drains. A deterministic ALLOW is deliberately NOT merged into
+                # `highest_decision`: contextual rules have not run for this event yet.
+                if result.decision in (Decision.DENY, Decision.REVIEW):
+                    merged_event_decision = Decision.merge(
+                        event.event_decision or Decision.ALLOW.value,
+                        result.decision,
+                    )
+                    event.event_decision = merged_event_decision.value
+                    call_session.highest_decision = Decision.merge(
+                        call_session.highest_decision,
+                        result.decision,
+                    ).value
+                    run_decision = merged_event_decision
+                else:
+                    run_decision = (
+                        Decision(event.event_decision)
+                        if event.event_decision is not None
+                        else Decision.REVIEW
+                    )
+            if allow_contextual and event.event_type == EventType.CALL_ENDED.value:
+                call_session.status = "ENDED"
+                call_session.ended_at = event.occurred_at
+
+            latency_ms = (time.perf_counter() - start) * 1000.0
+            run_status = "FAILED" if result.fail_closed_triggered else "SUCCEEDED"
+            session.add(
+                AuditRun(
+                    call_session_id=call_session.id,
+                    call_event_id=event.id,
+                    policy_version_id=policy.id if policy is not None else None,
+                    final_decision=run_decision.value,
+                    status=run_status,
+                    latency_ms=latency_ms,
+                    error_message=(
+                        "CRITICAL_POLICY_UNAVAILABLE" if result.fail_closed_triggered else None
+                    ),
+                )
+            )
+            self.metrics.record_evaluation(
+                latency_ms=latency_ms,
+                succeeded=not result.fail_closed_triggered,
+            )
+            return run_decision, persisted_findings
+
+        except Exception as exc:
+            latency_ms = (time.perf_counter() - start) * 1000.0
+            event.retry_count += 1
+            event.processing_status = ProcessingStatus.FAILED.value
+            event.last_error = str(exc)
+            fail_decision = Decision.DENY if self.settings.fail_closed else Decision.REVIEW
+            event.event_decision = Decision.merge(
+                event.event_decision or Decision.ALLOW.value,
+                fail_decision,
+            ).value
+            call_session.highest_decision = Decision.merge(
+                call_session.highest_decision,
+                fail_decision,
+            ).value
+            session.add(
+                AuditRun(
+                    call_session_id=call_session.id,
+                    call_event_id=event.id,
+                    policy_version_id=policy.id if policy is not None else None,
+                    final_decision=fail_decision.value,
+                    status="FAILED",
+                    latency_ms=latency_ms,
+                    error_message=str(exc),
+                )
+            )
+            self.metrics.record_evaluation(latency_ms=latency_ms, succeeded=False)
+            return fail_decision, []
+
+    def _evaluate_deterministic_only(
+        self, context: PolicyContext, policy: PolicyVersion | None
+    ):
+        """Run critical deterministic checks immediately for buffered out-of-order events."""
+        if policy is None or not policy.is_active:
+            return self.policy_coordinator._fail_closed_result(
+                "No active critical policy version is available for evaluation."
+            )
+        try:
+            return self.policy_coordinator.deterministic_evaluator.evaluate(
+                context, policy.config_json
+            )
+        except Exception as exc:
+            if self.settings.fail_closed or policy.is_critical:
+                return self.policy_coordinator._fail_closed_result(
+                    f"Critical deterministic evaluator failure: {exc}"
+                )
+            raise
+
+    def _persist_findings(
+        self,
+        session: Session,
+        call_session: CallSession,
+        event: CallEvent,
+        policy: PolicyVersion | None,
+        rule_findings: list[RuleFinding],
+    ) -> list[AuditFinding]:
+        """Persist findings idempotently using database uniqueness constraints."""
+        if policy is None:
+            return []
+
+        persisted: list[AuditFinding] = []
+        for item in rule_findings:
+            existing = session.scalar(
+                select(AuditFinding).where(
+                    AuditFinding.call_event_id == event.id,
+                    AuditFinding.policy_version_id == policy.id,
+                    AuditFinding.rule_id == item.rule_id,
+                )
+            )
+            if existing is not None:
+                persisted.append(existing)
+                continue
+
+            finding = AuditFinding(
+                call_session_id=call_session.id,
+                call_event_id=event.id,
+                policy_version_id=policy.id,
+                decision=item.decision.value,
+                rule_id=item.rule_id,
+                severity=item.severity.value,
+                explanation=item.explanation,
+                evidence_json=item.evidence,
+                is_critical=item.is_critical,
+            )
+            try:
+                with session.begin_nested():
+                    session.add(finding)
+                    session.flush()
+                persisted.append(finding)
+            except IntegrityError:
+                found = session.scalar(
+                    select(AuditFinding).where(
+                        AuditFinding.call_event_id == event.id,
+                        AuditFinding.policy_version_id == policy.id,
+                        AuditFinding.rule_id == item.rule_id,
+                    )
+                )
+                if found is not None:
+                    persisted.append(found)
+        return persisted
+
+    def drain_contiguous_pending(
+        self,
+        session: Session,
+        call_session: CallSession,
+    ) -> list[CallEvent]:
+        """Evaluate contiguous PENDING events in strict zero-based sequence order."""
+        expected_next = next_expected_sequence(session, call_session.id)
+
+        pending_events = session.scalars(
+            select(CallEvent)
+            .where(
+                CallEvent.call_session_id == call_session.id,
+                CallEvent.processing_status == ProcessingStatus.PENDING.value,
+                CallEvent.sequence_number >= expected_next,
+            )
+            .order_by(CallEvent.sequence_number.asc())
+        ).all()
+
+        evaluated_now: list[CallEvent] = []
+        for pending in pending_events:
+            if pending.sequence_number != expected_next:
+                break
+            self.evaluate_event(session, call_session, pending, allow_contextual=True)
+            if pending.processing_status != ProcessingStatus.EVALUATED.value:
+                break
+            evaluated_now.append(pending)
+            expected_next += 1
+        return evaluated_now
+
+    def retry_failed_events(self, session: Session, limit: int = 100) -> int:
+        """Re-evaluate recoverable FAILED events up to configured max retries.
+
+        Retry never reopens a finished call: events at or beyond a stored `call_ended`
+        sequence are skipped. Ingestion refuses to create such events, so this is a
+        guard for rows that failed *before* the terminal event was accepted — either
+        way, a `call_ended` must not be outrun or duplicated by a retry.
+        """
+        failed_events = session.scalars(
+            select(CallEvent)
+            .where(
+                CallEvent.processing_status == ProcessingStatus.FAILED.value,
+                CallEvent.retry_count <= self.settings.max_event_retries,
+            )
+            .order_by(CallEvent.occurred_at.asc(), CallEvent.sequence_number.asc())
+            .limit(limit)
+        ).all()
+
+        recovered = 0
+        touched_sessions: dict[object, CallSession] = {}
+        for ev in failed_events:
+            call_session = session.get(CallSession, ev.call_session_id)
+            if call_session is None:
+                continue
+            if self._is_after_terminal_event(session, call_session, ev):
+                # Leave the row FAILED (audit trail intact); it is simply not recoverable.
+                continue
+            self.evaluate_event(session, call_session, ev, allow_contextual=True)
+            if ev.processing_status == ProcessingStatus.EVALUATED.value:
+                recovered += 1
+                touched_sessions[call_session.id] = call_session
+
+        for call_session in touched_sessions.values():
+            self.drain_contiguous_pending(session, call_session)
+
+        session.commit()
+        return recovered
+
+    @staticmethod
+    def _is_after_terminal_event(
+        session: Session, call_session: CallSession, event: CallEvent
+    ) -> bool:
+        """Return True if `event` is at/after a stored `call_ended` for the same call."""
+        terminal_seq = session.scalar(
+            select(func.min(CallEvent.sequence_number)).where(
+                CallEvent.call_session_id == call_session.id,
+                CallEvent.event_type == EventType.CALL_ENDED.value,
+                CallEvent.id != event.id,
+            )
+        )
+        return terminal_seq is not None and event.sequence_number >= terminal_seq
+
+    def reconcile_gap(
+        self,
+        session: Session,
+        external_call_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> GapReconciliationResult:
+        """Escalate an abandoned sequence gap to REVIEW without fabricating events.
+
+        The idle window is measured from the server-generated `created_at` of the
+        earliest event blocked by the missing sequence. Client-supplied
+        `occurred_at` timestamps are never used. Blocked events stay PENDING and are
+        not authorized; the call decision is promoted monotonically to REVIEW.
+        """
+        row = session.execute(
+            select(CallSession)
+            .where(CallSession.external_call_id == external_call_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if row is None:
+            raise CallSessionNotFoundError(external_call_id)
+        call_session: CallSession = row
+
+        gap = _find_missing_gap(session, call_session.id)
+        if not gap.prefix_ready:
+            # An earlier stored sequence is PENDING/FAILED; a later hole is not an
+            # abandoned gap yet. Truthful no-op: no findings, no decision change.
+            return GapReconciliationResult(
+                status=GAP_STATUS_PREFIX_NOT_READY,
+                external_call_id=external_call_id,
+                missing_sequence=gap.pending_prefix_sequence,
+                call_decision=Decision(call_session.highest_decision),
+                gap_timeout_seconds=self.settings.gap_timeout_seconds,
+                event_left_pending=True,
+                **self._authorization(session, call_session),
+            )
+        if gap.missing_sequence is None or gap.first_blocked is None:
+            return GapReconciliationResult(
+                status=GAP_STATUS_NO_GAP,
+                external_call_id=external_call_id,
+                call_decision=Decision(call_session.highest_decision),
+                gap_timeout_seconds=self.settings.gap_timeout_seconds,
+                **self._authorization(session, call_session),
+            )
+
+        first_blocked = gap.first_blocked
+        current_time = now or datetime.now(UTC)
+        first_blocked_created_at = _as_utc(first_blocked.created_at)
+        idle_seconds = (current_time - first_blocked_created_at).total_seconds()
+        already_reconciled = session.scalar(
+            select(AuditFinding.id).where(
+                AuditFinding.call_event_id == first_blocked.id,
+                AuditFinding.rule_id == GAP_RULE_ID,
+            )
+        )
+        base = {
+            "external_call_id": external_call_id,
+            "missing_sequence": gap.missing_sequence,
+            "earliest_blocked_event_id": first_blocked.id,
+            "first_blocked_created_at": first_blocked_created_at,
+            "idle_seconds": round(idle_seconds, 3),
+            "gap_timeout_seconds": self.settings.gap_timeout_seconds,
+            "event_left_pending": True,
+        }
+
+        if already_reconciled is not None:
+            return GapReconciliationResult(
+                status=GAP_STATUS_ALREADY_RECONCILED,
+                call_decision=Decision(call_session.highest_decision),
+                **base,
+                **self._authorization(session, call_session),
+            )
+
+        if idle_seconds < self.settings.gap_timeout_seconds:
+            return GapReconciliationResult(
+                status=GAP_STATUS_NOT_EXPIRED,
+                call_decision=Decision(call_session.highest_decision),
+                **base,
+                **self._authorization(session, call_session),
+            )
+
+        policy = resolve_policy_version(session, self.settings)
+        if policy is None:
+            # No policy lineage to anchor the finding: refuse to fabricate one.
+            raise GAP_POLICY_UNAVAILABLE
+
+        self._persist_findings(
+            session=session,
+            call_session=call_session,
+            event=first_blocked,
+            policy=policy,
+            rule_findings=[
+                RuleFinding(
+                    rule_id=GAP_RULE_ID,
+                    decision=Decision.REVIEW,
+                    severity=Severity.MEDIUM,
+                    explanation=(
+                        f"Sequence {gap.missing_sequence} never arrived for call "
+                        f"'{external_call_id}'; blocked events were not evaluated. "
+                        f"Gap idle for {base['idle_seconds']}s "
+                        f"(timeout {self.settings.gap_timeout_seconds}s)."
+                    ),
+                    evidence={
+                        "missing_sequence": gap.missing_sequence,
+                        "earliest_blocked_event_id": str(first_blocked.id),
+                        "earliest_blocked_created_at": first_blocked_created_at.isoformat(),
+                        "idle_seconds": base["idle_seconds"],
+                        "gap_timeout_seconds": self.settings.gap_timeout_seconds,
+                        "blocked_event_ids": [str(ev.id) for ev in gap.blocked_events],
+                    },
+                    is_critical=False,
+                )
+            ],
+        )
+        call_session.highest_decision = Decision.merge(
+            call_session.highest_decision,
+            Decision.REVIEW,
+        ).value
+        session.commit()
+
+        return GapReconciliationResult(
+            status=GAP_STATUS_RECONCILED,
+            call_decision=Decision(call_session.highest_decision),
+            **base,
+            **self._authorization(session, call_session),
+        )
+
+
+@dataclass(frozen=True)
+class _SequenceGap:
+    """A missing sequence number plus the PENDING events it blocks."""
+
+    missing_sequence: int | None
+    first_blocked: CallEvent | None
+    blocked_events: list[CallEvent]
+    prefix_ready: bool = True
+    pending_prefix_sequence: int | None = None
+
+
+def next_expected_sequence(session: Session, call_session_id: object) -> int:
+    """Return the next sequence number the call must evaluate (max EVALUATED + 1, else 0).
+
+    Single source of truth for the contiguous-drain cursor. Used by both the ingestion
+    entry point and the drain loop; keep them on this helper so they cannot diverge.
+    """
+    max_evaluated = session.scalar(
+        select(func.max(CallEvent.sequence_number)).where(
+            CallEvent.call_session_id == call_session_id,
+            CallEvent.processing_status == ProcessingStatus.EVALUATED.value,
+        )
+    )
+    return 0 if max_evaluated is None else max_evaluated + 1
+
+
+def _find_missing_gap(session: Session, call_session_id: object) -> _SequenceGap:
+    """Return the first missing sequence and the PENDING events blocked behind it.
+
+    A genuine abandoned gap requires a contiguous prefix of events that are all
+    EVALUATED, followed by a sequence number with no stored event, while later
+    events already exist in PENDING.
+
+    A *stored* sequence number is not sufficient: if an earlier sequence exists but
+    is PENDING or FAILED, the prefix has not resolved yet and a later hole is not an
+    abandoned gap. In that case `prefix_ready` is False and reconciliation must be a
+    truthful no-op.
+    """
+    rows = session.execute(
+        select(CallEvent.sequence_number, CallEvent.id, CallEvent.processing_status)
+        .where(CallEvent.call_session_id == call_session_id)
+        .order_by(CallEvent.sequence_number.asc())
+    ).all()
+    status_by_seq: dict[int, str] = {}
+    stored: dict[int, object] = {}
+    pending_by_seq: dict[int, object] = {}
+    for seq, event_id, status in rows:
+        stored[seq] = event_id
+        status_by_seq[seq] = status
+        if status == ProcessingStatus.PENDING.value:
+            pending_by_seq[seq] = event_id
+    if not pending_by_seq:
+        return _SequenceGap(missing_sequence=None, first_blocked=None, blocked_events=[])
+
+    # Walk the stored prefix from 0 and stop at the first sequence that is either
+    # absent or not EVALUATED.
+    expected = 0
+    while expected in stored and status_by_seq[expected] == ProcessingStatus.EVALUATED.value:
+        expected += 1
+
+    if expected in stored:
+        # An earlier event exists but is PENDING/FAILED: the prefix cannot be trusted as
+        # complete, so a later hole must not be reconciled as abandoned.
+        return _SequenceGap(
+            missing_sequence=None,
+            first_blocked=None,
+            blocked_events=[],
+            prefix_ready=False,
+            pending_prefix_sequence=expected,
+        )
+
+    if not any(seq > expected for seq in stored):
+        # The missing sequence is the next expected event; nothing is blocked behind it.
+        return _SequenceGap(missing_sequence=None, first_blocked=None, blocked_events=[])
+
+    next_stored = min(seq for seq in stored if seq > expected)
+    blocked = session.scalars(
+        select(CallEvent)
+        .where(
+            CallEvent.call_session_id == call_session_id,
+            CallEvent.processing_status == ProcessingStatus.PENDING.value,
+            CallEvent.sequence_number >= next_stored,
+        )
+        .order_by(CallEvent.sequence_number.asc())
+    ).all()
+    if not blocked:
+        return _SequenceGap(missing_sequence=None, first_blocked=None, blocked_events=[])
+    return _SequenceGap(
+        missing_sequence=expected,
+        first_blocked=blocked[0],
+        blocked_events=list(blocked),
+    )
