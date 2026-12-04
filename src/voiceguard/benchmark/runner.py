@@ -43,6 +43,17 @@ from voiceguard.workload import (
 TERMINAL_STATUSES: frozenset[ProcessingStatus] = frozenset(
     {ProcessingStatus.EVALUATED, ProcessingStatus.DEAD_LETTER}
 )
+INGESTION_ATTEMPT_KINDS: frozenset[str] = frozenset(
+    {"primary", "duplicate_replay", "conflict_probe", "late_arrival"}
+)
+
+
+def build_httpx_limits(max_concurrency: int) -> httpx.Limits:
+    """Build explicit httpx connection pool limits sized for configured concurrency."""
+    return httpx.Limits(
+        max_connections=max(100, max_concurrency),
+        max_keepalive_connections=max(20, max_concurrency),
+    )
 
 
 def generate_run_id() -> str:
@@ -203,6 +214,7 @@ class _ScenarioRunState:
     actual_conflict_count: int = 0
     reconcile_status: str | None = None
     reconcile_attempted: bool = False
+    reconcile_ready_perf: float | None = None
     ingestion_error: str | None = None
     terminal_perf: float | None = None
     last_audit: CallAuditResponse | None = None
@@ -253,6 +265,7 @@ class BenchmarkRunner:
         client = self._injected_client or httpx.AsyncClient(
             base_url=self.config.base_url.rstrip("/"),
             timeout=httpx.Timeout(self.config.request_timeout_seconds),
+            limits=build_httpx_limits(self.config.max_concurrency),
         )
 
         request_samples: list[RequestSample] = []
@@ -555,8 +568,12 @@ class BenchmarkRunner:
 
                 if self._is_scenario_ready_for_terminal(state, audit):
                     if _scenario_has_omitted_gap(state.scenario) and not state.reconcile_attempted:
-                        if self.config.reconcile_wait_seconds > 0.0:
-                            await asyncio.sleep(self.config.reconcile_wait_seconds)
+                        if state.reconcile_ready_perf is None:
+                            state.reconcile_ready_perf = now_perf
+                        elapsed_wait = now_perf - state.reconcile_ready_perf
+                        if elapsed_wait < self.config.reconcile_wait_seconds:
+                            next_pending.append(sid)
+                            continue
                         await self._trigger_reconcile(
                             client=client,
                             state=state,
@@ -820,10 +837,9 @@ class BenchmarkRunner:
         outcomes: list[ScenarioOutcome],
     ) -> BenchmarkSummary:
         ingest_latencies = [
-            s.latency_ms
-            for s in request_samples
-            if s.attempt_kind in ("primary", "duplicate_replay", "conflict_probe", "late_arrival")
+            s.latency_ms for s in request_samples if s.attempt_kind in INGESTION_ATTEMPT_KINDS
         ]
+        ingest_request_count = len(ingest_latencies)
         e2e_latencies = [
             o.call_e2e_latency_ms
             for o in outcomes
@@ -897,7 +913,7 @@ class BenchmarkRunner:
             drain_duration_sec=round(drain_duration_sec, 4),
             total_run_duration_sec=round(total_run_duration_sec, 4),
             total_http_requests=len(request_samples),
-            request_throughput_rps=round(len(request_samples) / ingestion_duration_sec, 3),
+            request_throughput_rps=round(ingest_request_count / ingestion_duration_sec, 3),
             evaluated_event_count=evaluated_count,
             dead_letter_event_count=dead_letter_count,
             terminal_event_count=terminal_count,
