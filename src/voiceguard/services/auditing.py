@@ -2,16 +2,17 @@
 
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from voiceguard.config import Settings
 from voiceguard.db.models import AuditFinding, AuditRun, CallEvent, CallSession, PolicyVersion
-from voiceguard.domain import Actor, Decision, EventType, ProcessingStatus, Severity
+from voiceguard.db.session import db_now_utc
+from voiceguard.domain import Actor, Decision, EventType, FailureKind, ProcessingStatus, Severity
 from voiceguard.policy import (
     EvaluationResult,
     FailClosedPolicyCoordinator,
@@ -20,6 +21,7 @@ from voiceguard.policy import (
     resolve_policy_version,
 )
 from voiceguard.services.metrics import MetricsCollector
+from voiceguard.services.retry import classify_evaluation_failure, compute_retry_delay_seconds
 
 
 class CallSessionNotFoundError(Exception):
@@ -94,6 +96,56 @@ def _clear_lease_fields(event: CallEvent) -> None:
     event.claim_token = None
 
 
+def _clear_retry_and_dlq_fields(event: CallEvent) -> None:
+    """Clear retry scheduling and dead-letter metadata after successful evaluation."""
+    event.failure_kind = None
+    event.next_retry_at = None
+    event.dead_lettered_at = None
+    event.dead_letter_reason = None
+
+
+def _load_call_history(
+    session: Session,
+    call_session_id: UUID,
+    before_sequence: int,
+) -> tuple[dict[str, object], ...]:
+    """Load ordered prior call events annotated with critical safety DENY status."""
+    history_rows = session.scalars(
+        select(CallEvent)
+        .where(
+            CallEvent.call_session_id == call_session_id,
+            CallEvent.sequence_number < before_sequence,
+        )
+        .order_by(CallEvent.sequence_number.asc())
+    ).all()
+    if not history_rows:
+        return ()
+
+    critical_deny_event_ids = set(
+        session.scalars(
+            select(AuditFinding.call_event_id)
+            .where(
+                AuditFinding.call_session_id == call_session_id,
+                AuditFinding.decision == Decision.DENY.value,
+                AuditFinding.is_critical.is_(True),
+            )
+            .distinct()
+        ).all()
+    )
+    return tuple(
+        {
+            "sequence_number": row.sequence_number,
+            "event_type": row.event_type,
+            "actor": row.actor,
+            "payload": row.payload_json,
+            "event_decision": row.event_decision,
+            "occurred_at": _as_utc(row.occurred_at).isoformat(),
+            "has_critical_deny": row.id in critical_deny_event_ids,
+        }
+        for row in history_rows
+    )
+
+
 class AuditCoordinator:
     """Evaluates call events in sequence order and persists traceable findings."""
 
@@ -165,25 +217,7 @@ class AuditCoordinator:
         """Evaluate a single event against active policy and persist findings monotonically."""
         start = time.perf_counter()
         policy: PolicyVersion | None = resolve_policy_version(session, self.settings)
-
-        history_rows = session.scalars(
-            select(CallEvent)
-            .where(
-                CallEvent.call_session_id == call_session.id,
-                CallEvent.sequence_number < event.sequence_number,
-            )
-            .order_by(CallEvent.sequence_number.asc())
-        ).all()
-        history = tuple(
-            {
-                "sequence_number": row.sequence_number,
-                "event_type": row.event_type,
-                "actor": row.actor,
-                "payload": row.payload_json,
-                "event_decision": row.event_decision,
-            }
-            for row in history_rows
-        )
+        history = _load_call_history(session, call_session.id, event.sequence_number)
 
         context = PolicyContext(
             external_call_id=event.external_call_id,
@@ -216,6 +250,7 @@ class AuditCoordinator:
                 event.event_decision = merged_event_decision.value
                 event.processing_status = ProcessingStatus.EVALUATED.value
                 event.last_error = None
+                _clear_retry_and_dlq_fields(event)
                 run_decision = merged_event_decision
                 # Only fully evaluated events may raise the call-level decision, so an
                 # unevaluated event can never authorize a call prematurely.
@@ -272,30 +307,16 @@ class AuditCoordinator:
 
         except Exception as exc:
             latency_ms = (time.perf_counter() - start) * 1000.0
-            event.retry_count += 1
-            event.processing_status = ProcessingStatus.FAILED.value
-            event.last_error = str(exc)
-            fail_decision = Decision.DENY if self.settings.fail_closed else Decision.REVIEW
-            event.event_decision = Decision.merge(
-                event.event_decision or Decision.ALLOW.value,
-                fail_decision,
-            ).value
-            call_session.highest_decision = Decision.merge(
-                call_session.highest_decision,
-                fail_decision,
-            ).value
-            session.add(
-                AuditRun(
-                    call_session_id=call_session.id,
-                    call_event_id=event.id,
-                    policy_version_id=policy.id if policy is not None else None,
-                    final_decision=fail_decision.value,
-                    status="FAILED",
-                    latency_ms=latency_ms,
-                    error_message=str(exc),
-                )
+            failure_kind = classify_evaluation_failure(exc)
+            fail_decision = self.apply_evaluation_failure(
+                session=session,
+                call_session=call_session,
+                event=event,
+                policy_id=policy.id if policy is not None else None,
+                error_message=str(exc),
+                latency_ms=latency_ms,
+                failure_kind=failure_kind,
             )
-            self.metrics.record_evaluation(latency_ms=latency_ms, succeeded=False)
             return fail_decision, []
 
     def _evaluate_deterministic_only(
@@ -411,24 +432,7 @@ class AuditCoordinator:
             return None
 
         policy = resolve_policy_version(session, self.settings)
-        history_rows = session.scalars(
-            select(CallEvent)
-            .where(
-                CallEvent.call_session_id == call_session_id,
-                CallEvent.sequence_number < event.sequence_number,
-            )
-            .order_by(CallEvent.sequence_number.asc())
-        ).all()
-        history = tuple(
-            {
-                "sequence_number": row.sequence_number,
-                "event_type": row.event_type,
-                "actor": row.actor,
-                "payload": row.payload_json,
-                "event_decision": row.event_decision,
-            }
-            for row in history_rows
-        )
+        history = _load_call_history(session, call_session_id, event.sequence_number)
         context = PolicyContext(
             external_call_id=event.external_call_id,
             sequence_number=event.sequence_number,
@@ -494,6 +498,7 @@ class AuditCoordinator:
         event.processing_status = ProcessingStatus.EVALUATED.value
         event.last_error = None
         _clear_lease_fields(event)
+        _clear_retry_and_dlq_fields(event)
 
         call_session.highest_decision = Decision.merge(
             call_session.highest_decision,
@@ -532,12 +537,53 @@ class AuditCoordinator:
         policy_id: UUID | None,
         error_message: str,
         latency_ms: float,
+        failure_kind: FailureKind = FailureKind.TRANSIENT,
     ) -> Decision:
-        """Persist a genuine policy evaluation failure with fail-closed semantics."""
+        """Persist a genuine evaluation failure with fail-closed and retry/DLQ semantics.
+
+        `max_event_retries` (e.g. 3) means 1 initial attempt + at most 3 retries (4 total
+        attempts). When `retry_count` exceeds `max_event_retries`, or when `failure_kind`
+        is `PERMANENT`, or when the event is at/after a stored `call_ended`, the event
+        transitions to `DEAD_LETTER`. Otherwise it enters `FAILED` with bounded symmetric
+        jitter backoff in `next_retry_at` computed from database server time.
+        """
+        now = db_now_utc(session)
         event.retry_count += 1
-        event.processing_status = ProcessingStatus.FAILED.value
         event.last_error = error_message
         _clear_lease_fields(event)
+
+        if self._is_after_terminal_event(session, call_session, event):
+            event.processing_status = ProcessingStatus.DEAD_LETTER.value
+            event.failure_kind = FailureKind.PERMANENT.value
+            event.next_retry_at = None
+            event.dead_lettered_at = now
+            event.dead_letter_reason = "after_terminal_event"
+        elif failure_kind == FailureKind.PERMANENT:
+            event.processing_status = ProcessingStatus.DEAD_LETTER.value
+            event.failure_kind = FailureKind.PERMANENT.value
+            event.next_retry_at = None
+            event.dead_lettered_at = now
+            event.dead_letter_reason = f"permanent_failure: {error_message}"
+        elif event.retry_count > self.settings.max_event_retries:
+            event.processing_status = ProcessingStatus.DEAD_LETTER.value
+            event.failure_kind = FailureKind.TRANSIENT.value
+            event.next_retry_at = None
+            event.dead_lettered_at = now
+            event.dead_letter_reason = (
+                f"max_retries_exceeded ({self.settings.max_event_retries})"
+            )
+        else:
+            delay_seconds = compute_retry_delay_seconds(
+                event.retry_count,
+                base_delay_seconds=self.settings.retry_base_delay_seconds,
+                max_delay_seconds=self.settings.retry_max_delay_seconds,
+                jitter_ratio=self.settings.retry_jitter_ratio,
+            )
+            event.processing_status = ProcessingStatus.FAILED.value
+            event.failure_kind = FailureKind.TRANSIENT.value
+            event.next_retry_at = now + timedelta(seconds=delay_seconds)
+            event.dead_lettered_at = None
+            event.dead_letter_reason = None
 
         fail_decision = Decision.DENY if self.settings.fail_closed else Decision.REVIEW
         event.event_decision = Decision.merge(
@@ -563,17 +609,23 @@ class AuditCoordinator:
         return fail_decision
 
     def retry_failed_events(self, session: Session, limit: int = 100) -> int:
-        """Re-evaluate recoverable FAILED events up to configured max retries.
+        """Re-evaluate recoverable FAILED events immediately (operator override).
 
-        Retry never reopens a finished call: events at or beyond a stored `call_ended`
-        sequence are skipped. Acquires `CallSession` row lock on PostgreSQL in consistent
-        order and skips calls currently being processed by an active worker.
+        Bypasses `next_retry_at` backoff for retryable FAILED events while preserving:
+        - `DEAD_LETTER` rows are never re-run automatically by this endpoint;
+        - events at/after a stored `call_ended` are skipped;
+        - `CallSession` row lock is acquired in ascending `call_session_id` order;
+        - sessions with active `PROCESSING` rows are skipped.
         """
         failed_candidates = session.execute(
             select(CallEvent.id, CallEvent.call_session_id)
             .where(
                 CallEvent.processing_status == ProcessingStatus.FAILED.value,
                 CallEvent.retry_count <= self.settings.max_event_retries,
+                or_(
+                    CallEvent.failure_kind.is_(None),
+                    CallEvent.failure_kind != FailureKind.PERMANENT.value,
+                ),
             )
             .order_by(CallEvent.occurred_at.asc(), CallEvent.sequence_number.asc())
             .limit(limit)

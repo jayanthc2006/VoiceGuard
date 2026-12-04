@@ -205,6 +205,19 @@ A schema/default change was deliberately not made: `ALLOW` is a meaningful accum
 
 In M2.1 `async` audit mode (`VOICEGUARD_AUDIT_MODE=async`), `POST /api/v1/events` performs only synchronous deterministic critical pre-checks before returning `processing_status="PENDING"` and `event_decision=null` for events awaiting background contextual evaluation. Because `call_decision` mirrors `CallSession.highest_decision` (the untouched `ALLOW` accumulator default), consumers must not interpret `call_decision="ALLOW"` as provisional or finalized authorization while `processing_status="PENDING"` and `event_decision=null`.
 
+### M2.2 Contextual Processing & Retry Recovery
+
+- **Multi-Turn Contextual Rules**:
+  - `CTX-SEQ-001` tracks the *latest* caller verification state in history (a later `verified=False` revokes an earlier verification).
+  - `CTX-SEQ-003` enforces a `Decimal`-safe cumulative autonomous transfer cap across prior `initiate_transfer` `tool_call`s using `max_autonomous_transfer_amount` (deduplicated by `sequence_number`, ignoring `tool_result`s).
+  - `CTX-SEQ-004` blocks subsequent non-handoff `tool_call`s after any prior critical safety `DENY` finding (`AuditFinding.is_critical == True`), allowing only configured `safe_handoff_tools` (`escalate_to_supervisor`).
+- **Failure Classification, Backoff & Dead-Letter**:
+  - `TransientEvaluationError` and narrow network/timeout `OSError` subclasses schedule `FAILED` with exponential backoff + bounded symmetric jitter (`next_retry_at` from DB `clock_timestamp()`).
+  - `max_event_retries` (default `3`) permits 1 initial attempt + at most 3 retries (4 total attempts), after which exhausted rows transition to `DEAD_LETTER`.
+  - `PermanentEvaluationError`, invalid schema/type errors, filesystem `OSError`s, and events at/after a stored `call_ended` transition directly to `DEAD_LETTER`.
+  - Exact M1 fail-closed monotonicity is preserved: transient and permanent failures merge fail-closed `DENY` into `event_decision` and `CallSession.highest_decision`; a later successful retry never downgrades `DENY`.
+  - Stale-lease crash recovery resets expired `PROCESSING` rows back to `PENDING` (`retry_count == 0`) or `FAILED` (`retry_count > 0`, `next_retry_at = now`) without consuming `retry_count`; repeated external crashes are observable via monotonic `claim_generation`.
+
 ---
 
 ## 9. Concurrency Layering (intentional)

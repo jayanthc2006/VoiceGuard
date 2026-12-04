@@ -14,8 +14,10 @@ from sqlalchemy.orm import Session, sessionmaker
 from voiceguard.config import Settings
 from voiceguard.db.models import CallEvent, CallSession, WorkerHeartbeat
 from voiceguard.db.session import db_now_utc
+from voiceguard.domain import FailureKind
 from voiceguard.policy import ensure_default_policy_version
 from voiceguard.services.auditing import AuditCoordinator
+from voiceguard.services.retry import classify_evaluation_failure
 from voiceguard.worker.claimer import ClaimedEvent, QueueClaimer, StaleClaimError
 
 logger = logging.getLogger(__name__)
@@ -106,8 +108,10 @@ class AuditWorker:
             result, latency_ms = self.audit_coordinator.run_prepared_evaluation(prepared)
         except Exception as eval_exc:
             latency_ms = (time.perf_counter() - eval_start) * 1000.0
+            failure_kind = classify_evaluation_failure(eval_exc)
             logger.exception(
-                "Policy evaluation error for event %s (call=%s): %s",
+                "Policy evaluation error (%s) for event %s (call=%s): %s",
+                failure_kind.value,
                 claim.event_id,
                 claim.external_call_id,
                 eval_exc,
@@ -117,6 +121,7 @@ class AuditWorker:
                 policy_id=prepared.policy_id,
                 error_message=str(eval_exc),
                 latency_ms=latency_ms,
+                failure_kind=failure_kind,
             )
             return True
 
@@ -195,6 +200,7 @@ class AuditWorker:
         policy_id: uuid.UUID | None,
         error_message: str,
         latency_ms: float,
+        failure_kind: FailureKind = FailureKind.TRANSIENT,
     ) -> None:
         if self.claimer.call_locks is not None:
             with self.claimer.call_locks.acquire(claim.external_call_id):
@@ -203,6 +209,7 @@ class AuditWorker:
                     policy_id=policy_id,
                     error_message=error_message,
                     latency_ms=latency_ms,
+                    failure_kind=failure_kind,
                 )
         else:
             self._commit_failure_locked(
@@ -210,6 +217,7 @@ class AuditWorker:
                 policy_id=policy_id,
                 error_message=error_message,
                 latency_ms=latency_ms,
+                failure_kind=failure_kind,
             )
 
     def _commit_failure_locked(
@@ -219,6 +227,7 @@ class AuditWorker:
         policy_id: uuid.UUID | None,
         error_message: str,
         latency_ms: float,
+        failure_kind: FailureKind = FailureKind.TRANSIENT,
     ) -> None:
         with self.session_factory() as session:
             try:
@@ -236,6 +245,7 @@ class AuditWorker:
                     policy_id=policy_id,
                     error_message=error_message,
                     latency_ms=latency_ms,
+                    failure_kind=failure_kind,
                 )
                 session.commit()
                 self.failed_count += 1

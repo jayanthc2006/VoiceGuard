@@ -67,6 +67,7 @@ class CallEvent(TimestampMixin, Base):
         ),
         Index("ix_call_events_status_created", "processing_status", "created_at"),
         Index("ix_call_events_status_lease", "processing_status", "lease_expires_at"),
+        Index("ix_call_events_status_next_retry", "processing_status", "next_retry_at"),
         Index(
             "ix_call_events_session_status_seq",
             "call_session_id",
@@ -108,6 +109,14 @@ class CallEvent(TimestampMixin, Base):
     claim_generation: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
+    failure_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    dead_lettered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    dead_letter_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     call_session: Mapped[CallSession] = relationship(back_populates="events")
     findings: Mapped[list["AuditFinding"]] = relationship(back_populates="call_event")

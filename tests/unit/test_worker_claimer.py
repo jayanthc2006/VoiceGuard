@@ -177,3 +177,48 @@ def test_recover_stale_leases_only_resets_expired_processing_rows(db_url: str) -
             assert r_live.claimed_by == "worker-a"
     finally:
         engine.dispose()
+
+
+def test_claim_next_automatically_claims_legacy_failed_row_with_null_failure_kind(
+    db_url: str,
+) -> None:
+    """Pre-M2.2 FAILED rows (failure_kind=None, next_retry_at=None) are automatically retryable."""
+    engine = build_engine(Settings(env="test", database_url=db_url))
+    session_factory = build_session_factory(engine)
+    try:
+        _, legacy_ev = _seed_call_event(
+            session_factory,
+            external_call_id="call-legacy-failed",
+            sequence_number=0,
+            status=ProcessingStatus.FAILED,
+        )
+        _, perm_ev = _seed_call_event(
+            session_factory,
+            external_call_id="call-perm-failed",
+            sequence_number=0,
+            status=ProcessingStatus.FAILED,
+        )
+        with session_factory() as session:
+            row_legacy = session.get(CallEvent, legacy_ev.id)
+            row_perm = session.get(CallEvent, perm_ev.id)
+            assert row_legacy is not None and row_perm is not None
+            row_legacy.retry_count = 1
+            row_legacy.failure_kind = None
+            row_legacy.next_retry_at = None
+
+            row_perm.retry_count = 1
+            row_perm.failure_kind = "PERMANENT"
+            row_perm.next_retry_at = None
+            session.commit()
+
+        claimer = QueueClaimer(session_factory, lease_seconds=30, max_event_retries=3)
+        claimed = claimer.claim_next("worker-legacy")
+        assert claimed is not None
+        assert claimed.event_id == legacy_ev.id
+        assert claimed.external_call_id == "call-legacy-failed"
+        assert claimed.claim_generation == 1
+
+        # PERMANENT row remains excluded from automatic claiming
+        assert claimer.claim_next("worker-legacy") is None
+    finally:
+        engine.dispose()

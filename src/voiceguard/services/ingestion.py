@@ -386,6 +386,10 @@ class EventIngestionService:
                     event_decision=Decision(ev.event_decision) if ev.event_decision else None,
                     retry_count=ev.retry_count,
                     last_error=ev.last_error,
+                    failure_kind=ev.failure_kind,
+                    next_retry_at=ev.next_retry_at,
+                    dead_lettered_at=ev.dead_lettered_at,
+                    dead_letter_reason=ev.dead_letter_reason,
                 )
                 for ev in events
             ],

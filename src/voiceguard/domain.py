@@ -51,6 +51,14 @@ class ProcessingStatus(StrEnum):
     PROCESSING = "PROCESSING"
     EVALUATED = "EVALUATED"
     FAILED = "FAILED"
+    DEAD_LETTER = "DEAD_LETTER"
+
+
+class FailureKind(StrEnum):
+    """Classification of an evaluation failure for retry eligibility."""
+
+    TRANSIENT = "TRANSIENT"
+    PERMANENT = "PERMANENT"
 
 
 class Severity(StrEnum):

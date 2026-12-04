@@ -14,6 +14,7 @@ from voiceguard.domain import Decision, Severity
 from voiceguard.policy.base import EvaluationResult, PolicyContext, PolicyEvaluator, RuleFinding
 from voiceguard.policy.contextual import ContextualSequenceAnalyzer
 from voiceguard.policy.deterministic import DeterministicPolicyEngine
+from voiceguard.policy.errors import PermanentEvaluationError, TransientEvaluationError
 
 DEFAULT_POLICY_CONFIG: dict[str, Any] = {
     "enforce_tool_allowlist": True,
@@ -28,6 +29,9 @@ DEFAULT_POLICY_CONFIG: dict[str, Any] = {
     ],
     "review_tools": [
         "issue_fee_waiver",
+        "escalate_to_supervisor",
+    ],
+    "safe_handoff_tools": [
         "escalate_to_supervisor",
     ],
     "denied_tools": [
@@ -148,6 +152,8 @@ class FailClosedPolicyCoordinator:
             det_result = self.deterministic_evaluator.evaluate(context, policy.config_json)
             findings.extend(det_result.findings)
             decision = Decision.merge(decision, det_result.decision)
+        except (TransientEvaluationError, PermanentEvaluationError):
+            raise
         except Exception as exc:
             if self.fail_closed or policy.is_critical:
                 return self._fail_closed_result(
@@ -159,6 +165,8 @@ class FailClosedPolicyCoordinator:
             ctx_result = self.contextual_evaluator.evaluate(context, policy.config_json)
             findings.extend(ctx_result.findings)
             decision = Decision.merge(decision, ctx_result.decision)
+        except (TransientEvaluationError, PermanentEvaluationError):
+            raise
         except Exception as exc:
             findings.append(
                 RuleFinding(

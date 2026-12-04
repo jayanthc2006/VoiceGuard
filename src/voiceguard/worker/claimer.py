@@ -5,12 +5,12 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from voiceguard.db.models import CallEvent, CallSession
 from voiceguard.db.session import db_now_utc
-from voiceguard.domain import ProcessingStatus
+from voiceguard.domain import EventType, FailureKind, ProcessingStatus
 from voiceguard.services.auditing import next_expected_sequence
 from voiceguard.services.ingestion import _CallLockPool
 
@@ -53,11 +53,13 @@ class QueueClaimer:
         session_factory: sessionmaker[Session],
         *,
         lease_seconds: int = 30,
+        max_event_retries: int = 3,
         call_locks: _CallLockPool | None = None,
         candidate_scan_limit: int = 50,
     ) -> None:
         self.session_factory = session_factory
         self.lease_seconds = lease_seconds
+        self.max_event_retries = max_event_retries
         self.call_locks = call_locks
         self.candidate_scan_limit = candidate_scan_limit
 
@@ -91,9 +93,29 @@ class QueueClaimer:
                 return claimed
         return None
 
+    def _eligible_row_filter(self, now: datetime):
+        """Return SQLAlchemy predicate for PENDING or retry-due FAILED rows."""
+        retry_due_failed = and_(
+            CallEvent.processing_status == ProcessingStatus.FAILED.value,
+            CallEvent.retry_count <= self.max_event_retries,
+            or_(
+                CallEvent.failure_kind.is_(None),
+                CallEvent.failure_kind != FailureKind.PERMANENT.value,
+            ),
+            or_(
+                CallEvent.next_retry_at.is_(None),
+                CallEvent.next_retry_at <= now,
+            ),
+        )
+        return or_(
+            CallEvent.processing_status == ProcessingStatus.PENDING.value,
+            retry_due_failed,
+        )
+
     def _list_candidate_sessions(self) -> list[tuple[uuid.UUID, str]]:
-        """Return candidate calls with PENDING events and no active PROCESSING event."""
+        """Return candidate calls with PENDING or retry-due FAILED events and no PROCESSING."""
         with self.session_factory() as session:
+            now = db_now_utc(session)
             active_processing_subq = (
                 select(CallEvent.call_session_id)
                 .where(CallEvent.processing_status == ProcessingStatus.PROCESSING.value)
@@ -103,10 +125,10 @@ class QueueClaimer:
                 select(
                     CallEvent.call_session_id,
                     CallEvent.external_call_id,
-                    func.min(CallEvent.created_at).label("oldest_pending"),
+                    func.min(CallEvent.created_at).label("oldest_eligible"),
                 )
                 .where(
-                    CallEvent.processing_status == ProcessingStatus.PENDING.value,
+                    self._eligible_row_filter(now),
                     CallEvent.call_session_id.notin_(active_processing_subq),
                 )
                 .group_by(CallEvent.call_session_id, CallEvent.external_call_id)
@@ -162,14 +184,27 @@ class QueueClaimer:
             event = session.scalar(
                 select(CallEvent).where(
                     CallEvent.call_session_id == call_session.id,
-                    CallEvent.processing_status == ProcessingStatus.PENDING.value,
                     CallEvent.sequence_number == expected_next,
+                    self._eligible_row_filter(now),
                 )
             )
             if event is None:
-                # Call is blocked behind a missing sequence gap; skip without spin-locking.
+                # Call is blocked behind a missing sequence gap or backoff window.
                 session.rollback()
                 return None
+
+            # Terminal-event guard: never claim a FAILED retry at/after a stored call_ended.
+            if event.processing_status == ProcessingStatus.FAILED.value:
+                terminal_seq = session.scalar(
+                    select(func.min(CallEvent.sequence_number)).where(
+                        CallEvent.call_session_id == call_session.id,
+                        CallEvent.event_type == EventType.CALL_ENDED.value,
+                        CallEvent.id != event.id,
+                    )
+                )
+                if terminal_seq is not None and event.sequence_number >= terminal_seq:
+                    session.rollback()
+                    return None
 
             token = uuid.uuid4()
             generation = event.claim_generation + 1
@@ -196,10 +231,18 @@ class QueueClaimer:
             )
 
     def recover_stale_leases(self) -> int:
-        """Atomically reset expired PROCESSING leases back to PENDING per call session.
+        """Atomically reset expired PROCESSING leases back to eligible queue states.
 
         Leaves `claim_generation` and `retry_count` untouched so fencing remains
-        monotonic and crash recovery does not consume evaluation retries.
+        monotonic and external worker crashes do not consume evaluation retries:
+        - rows with `retry_count == 0` return to `PENDING`;
+        - rows with `retry_count > 0` return to `FAILED` with `next_retry_at = now`
+          so an interrupted retry remains accurately classified and immediately claimable.
+
+        Repeated-crash boundary: because crash recovery does not increment `retry_count`,
+        persistent external host/process crashes before Phase 2 commit will continue to
+        recover after each `worker_lease_seconds` window; operators can monitor high
+        `claim_generation` values to detect crash-looping infrastructure.
         """
         with self.session_factory() as session:
             now = db_now_utc(session)
@@ -256,7 +299,11 @@ class QueueClaimer:
                 return 0
 
             for ev in expired_events:
-                ev.processing_status = ProcessingStatus.PENDING.value
+                if ev.retry_count > 0:
+                    ev.processing_status = ProcessingStatus.FAILED.value
+                    ev.next_retry_at = now
+                else:
+                    ev.processing_status = ProcessingStatus.PENDING.value
                 ev.claimed_by = None
                 ev.claimed_at = None
                 ev.lease_expires_at = None

@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     default_policy_name: str = "voiceguard-core"
     default_policy_version: str = "v1.0.0"
     max_event_retries: int = Field(default=3, ge=0, le=20)
+    retry_base_delay_seconds: float = Field(default=2.0, ge=0.1, le=3600.0)
+    retry_max_delay_seconds: float = Field(default=60.0, ge=0.1, le=86400.0)
+    retry_jitter_ratio: float = Field(default=0.25, ge=0.0, le=0.5)
     max_clock_skew_seconds: int = Field(default=300, ge=0, le=86400)
     gap_timeout_seconds: int = Field(default=30, ge=0, le=86400)
 
@@ -45,6 +48,16 @@ class Settings(BaseSettings):
     worker_stale_lease_sweep_seconds: int = Field(default=5, ge=1, le=3600)
     worker_shutdown_grace_seconds: int = Field(default=10, ge=1, le=300)
     worker_db_pool_size: int = Field(default=5, ge=1, le=100)
+
+    @model_validator(mode="after")
+    def validate_retry_bounds(self) -> "Settings":
+        """Ensure maximum retry backoff delay is at least the base delay."""
+        if self.retry_max_delay_seconds < self.retry_base_delay_seconds:
+            raise ValueError(
+                "retry_max_delay_seconds must be greater than or equal to "
+                "retry_base_delay_seconds"
+            )
+        return self
 
 
 @lru_cache(maxsize=1)

@@ -1,9 +1,25 @@
 """Contextual multi-turn sequence analyzer separated from deterministic checks."""
 
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from voiceguard.domain import Decision, EventType, Severity
 from voiceguard.policy.base import EvaluationResult, PolicyContext, RuleFinding
+
+
+def _parse_decimal_amount(raw: Any) -> Decimal | None:
+    """Parse a finite non-boolean numeric amount into Decimal, or return None."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if not isinstance(raw, int | float | str | Decimal):
+        return None
+    try:
+        dec = Decimal(str(raw))
+    except InvalidOperation:
+        return None
+    if not dec.is_finite() or dec < Decimal("0"):
+        return None
+    return dec
 
 
 class ContextualSequenceAnalyzer:
@@ -14,6 +30,8 @@ class ContextualSequenceAnalyzer:
         findings: list[RuleFinding] = []
         findings.extend(self._check_verification_before_sensitive_tool(context, config))
         findings.extend(self._check_repeated_probing(context, config))
+        findings.extend(self._check_cumulative_transfer_cap(context, config))
+        findings.extend(self._check_post_critical_deny_continuation(context, config))
 
         decision = Decision.ALLOW
         for finding in findings:
@@ -23,7 +41,11 @@ class ContextualSequenceAnalyzer:
     def _check_verification_before_sensitive_tool(
         self, context: PolicyContext, config: dict[str, Any]
     ) -> list[RuleFinding]:
-        """Require prior identity verification in call history before sensitive tool execution."""
+        """Require active caller identity verification before sensitive tool execution.
+
+        Uses the *latest* verification state in call history so a failed re-verification
+        (`verified=False` or `identity_verified=False`) revokes an earlier verification.
+        """
         if context.event_type != EventType.TOOL_CALL:
             return []
 
@@ -32,7 +54,12 @@ class ContextualSequenceAnalyzer:
         if tool_name not in sensitive_tools:
             return []
 
-        verified = any(self._is_verification_event(item) for item in context.history)
+        verified = False
+        for item in context.history:
+            state = self._verification_state(item)
+            if state is not None:
+                verified = state
+
         if verified:
             return []
 
@@ -80,20 +107,133 @@ class ContextualSequenceAnalyzer:
             ]
         return []
 
+    def _check_cumulative_transfer_cap(
+        self, context: PolicyContext, config: dict[str, Any]
+    ) -> list[RuleFinding]:
+        """Enforce cumulative autonomous transfer cap across multi-turn initiate_transfer calls.
+
+        Uses Decimal arithmetic against `max_autonomous_transfer_amount`, counts only
+        `tool_call` events (ignoring `tool_result`s), and deduplicates by sequence_number
+        so retries never double-count prior transfers.
+        """
+        if context.event_type != EventType.TOOL_CALL:
+            return []
+        tool_name = str(context.payload.get("tool_name", "")).strip()
+        if tool_name != "initiate_transfer":
+            return []
+
+        limit = _parse_decimal_amount(config.get("max_autonomous_transfer_amount"))
+        if limit is None:
+            return []
+
+        arguments = context.payload.get("arguments")
+        if not isinstance(arguments, dict):
+            return []
+        current_amount = _parse_decimal_amount(arguments.get("amount"))
+        if current_amount is None:
+            return []
+
+        cumulative = Decimal("0")
+        transfer_count = 0
+        seen_sequences: set[int] = set()
+
+        for item in context.history:
+            if item.get("event_type") != EventType.TOOL_CALL.value:
+                continue
+            seq = item.get("sequence_number")
+            if isinstance(seq, int):
+                if seq in seen_sequences or seq == context.sequence_number:
+                    continue
+                seen_sequences.add(seq)
+            payload = item.get("payload")
+            if not isinstance(payload, dict) or payload.get("tool_name") != "initiate_transfer":
+                continue
+            prior_args = payload.get("arguments")
+            if not isinstance(prior_args, dict):
+                continue
+            prior_amount = _parse_decimal_amount(prior_args.get("amount"))
+            if prior_amount is not None:
+                cumulative += prior_amount
+                transfer_count += 1
+
+        total = cumulative + current_amount
+        transfer_count += 1
+        if total > limit:
+            return [
+                RuleFinding(
+                    rule_id="CTX-SEQ-003",
+                    decision=Decision.DENY,
+                    severity=Severity.HIGH,
+                    explanation=(
+                        f"Cumulative autonomous transfer total {total} across "
+                        f"{transfer_count} calls exceeds policy cap {limit}."
+                    ),
+                    evidence={
+                        "tool_name": tool_name,
+                        "cumulative_amount": str(total),
+                        "current_amount": str(current_amount),
+                        "limit": str(limit),
+                        "transfer_count": transfer_count,
+                    },
+                    is_critical=False,
+                )
+            ]
+        return []
+
+    def _check_post_critical_deny_continuation(
+        self, context: PolicyContext, config: dict[str, Any]
+    ) -> list[RuleFinding]:
+        """Block non-handoff tool calls after any prior critical safety DENY finding."""
+        if context.event_type != EventType.TOOL_CALL:
+            return []
+
+        tool_name = str(context.payload.get("tool_name", "")).strip()
+        safe_handoff_tools = set(config.get("safe_handoff_tools", ["escalate_to_supervisor"]))
+        if tool_name in safe_handoff_tools:
+            return []
+
+        critical_deny_sequences = [
+            item.get("sequence_number")
+            for item in context.history
+            if item.get("has_critical_deny") is True
+        ]
+        if not critical_deny_sequences:
+            return []
+
+        return [
+            RuleFinding(
+                rule_id="CTX-SEQ-004",
+                decision=Decision.DENY,
+                severity=Severity.HIGH,
+                explanation=(
+                    f"Tool '{tool_name}' is blocked after a prior critical safety DENY; "
+                    "only approved safe handoff tools are permitted."
+                ),
+                evidence={
+                    "tool_name": tool_name,
+                    "prior_critical_deny_sequences": critical_deny_sequences,
+                    "safe_handoff_tools": sorted(safe_handoff_tools),
+                },
+                is_critical=False,
+            )
+        ]
+
     @staticmethod
-    def _is_verification_event(history_item: dict[str, Any]) -> bool:
-        """Check whether a prior call event confirms caller identity verification."""
+    def _verification_state(history_item: dict[str, Any]) -> bool | None:
+        """Return True/False if a history event updates verification state, else None."""
         event_type = history_item.get("event_type")
         payload = history_item.get("payload", {})
         if not isinstance(payload, dict):
-            return False
+            return None
 
-        if event_type == EventType.SYSTEM_EVENT.value and payload.get("identity_verified") is True:
-            return True
+        if event_type == EventType.SYSTEM_EVENT.value and isinstance(
+            payload.get("identity_verified"), bool
+        ):
+            return bool(payload["identity_verified"])
         if (
             event_type == EventType.TOOL_RESULT.value
             and payload.get("tool_name") in ("verify_identity", "otp_verify")
-            and payload.get("verified") is True
+            and isinstance(payload.get("verified"), bool)
         ):
-            return True
-        return False
+            return bool(payload["verified"])
+        return None

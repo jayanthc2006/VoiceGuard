@@ -6,7 +6,7 @@ from collections import deque
 from datetime import timedelta
 from threading import Lock
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from voiceguard.db.models import AuditRun, CallEvent, WorkerHeartbeat
@@ -106,6 +106,46 @@ class MetricsCollector:
             )
             or 0
         )
+        retry_scheduled_events = int(
+            session.scalar(
+                select(func.count(CallEvent.id)).where(
+                    CallEvent.processing_status == ProcessingStatus.FAILED.value,
+                    CallEvent.next_retry_at.is_not(None),
+                )
+            )
+            or 0
+        )
+        dead_letter_events = int(
+            session.scalar(
+                select(func.count(CallEvent.id)).where(
+                    CallEvent.processing_status == ProcessingStatus.DEAD_LETTER.value
+                )
+            )
+            or 0
+        )
+        # Logical retries begun after the initial evaluation attempt.
+        # `retry_count` counts failure occurrences (starting with the initial attempt), so:
+        # - EVALUATED / PROCESSING: `retry_count` retries have begun or completed;
+        # - FAILED / DEAD_LETTER: `max(retry_count - 1, 0)` excludes the initial failure;
+        # - PENDING: 0. Stale-lease crash recovery never increments `retry_count`.
+        retry_attempts_expr = case(
+            (
+                CallEvent.processing_status.in_(
+                    (ProcessingStatus.EVALUATED.value, ProcessingStatus.PROCESSING.value)
+                ),
+                CallEvent.retry_count,
+            ),
+            (
+                CallEvent.processing_status.in_(
+                    (ProcessingStatus.FAILED.value, ProcessingStatus.DEAD_LETTER.value)
+                ),
+                case((CallEvent.retry_count > 1, CallEvent.retry_count - 1), else_=0),
+            ),
+            else_=0,
+        )
+        total_retries_attempted = int(
+            session.scalar(select(func.coalesce(func.sum(retry_attempts_expr), 0))) or 0
+        )
         cutoff = db_now_utc(session) - timedelta(seconds=worker_heartbeat_stale_seconds)
         active_workers = int(
             session.scalar(
@@ -144,6 +184,9 @@ class MetricsCollector:
             failed_events=failed_events,
             pending_queue_depth=pending_queue_depth,
             processing_events=processing_events,
+            retry_scheduled_events=retry_scheduled_events,
+            dead_letter_events=dead_letter_events,
+            total_retries_attempted=total_retries_attempted,
             active_workers=active_workers,
             throughput_events_per_sec=throughput,
             latency_ms_p50=_percentile(latencies, 50.0),

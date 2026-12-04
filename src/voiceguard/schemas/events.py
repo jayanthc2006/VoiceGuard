@@ -118,6 +118,10 @@ class CallEventSummary(BaseModel):
     event_decision: Decision | None
     retry_count: int
     last_error: str | None
+    failure_kind: str | None = None
+    next_retry_at: datetime | None = None
+    dead_lettered_at: datetime | None = None
+    dead_letter_reason: str | None = None
 
 
 class CallAuditResponse(BaseModel):

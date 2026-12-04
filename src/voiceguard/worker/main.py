@@ -37,6 +37,7 @@ def build_worker(
     claimer = QueueClaimer(
         session_factory=session_factory,
         lease_seconds=cfg.worker_lease_seconds,
+        max_event_retries=cfg.max_event_retries,
     )
     worker = AuditWorker(
         settings=cfg,
