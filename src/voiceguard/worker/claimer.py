@@ -118,60 +118,108 @@ class QueueClaimer:
         """Return SQLAlchemy predicate for PENDING or retry-due FAILED CallEvent rows."""
         return self._eligible_row_filter_for(CallEvent, now)
 
-    def _claim_postgres_skip_locked(self, worker_id: str) -> ClaimedEvent | None:
-        """Atomically select, lock (`FOR UPDATE SKIP LOCKED`), and claim one eligible event."""
-        ev_elig = aliased(CallEvent)
-        ev_eval = aliased(CallEvent)
-        ev_proc = aliased(CallEvent)
+    def _build_postgres_claim_stmt(
+        self,
+        *,
+        status: ProcessingStatus,
+        skipped_session_ids: list[uuid.UUID],
+    ):
+        """Build an index-ordered PostgreSQL `FOR UPDATE OF call_sessions SKIP LOCKED` claim query.
 
-        evaluated_prefix_count = (
-            select(func.count(ev_eval.id))
+        Drives from `call_events` (`ix_call_events_status_created` for PENDING or
+        `ix_call_events_status_next_retry` for retry-due FAILED) rather than scanning
+        `call_sessions`, avoiding O(total_historical_sessions) sequential scans and sorts.
+
+        Contiguous-prefix eligibility uses `sequence_number = 0` or a `LEFT JOIN LATERAL`
+        exact-key Index-Only lookup for `(call_session_id, 'EVALUATED', sequence_number - 1)`
+        on `ix_call_events_session_status_seq` (equivalent to `COUNT(EVALUATED < seq) == seq`
+        under INV-4, and always re-verified by `next_expected_sequence()` under the
+        `CallSession FOR UPDATE` lock in `_finalize_claim_on_locked_session()`).
+        """
+        ev_elig = aliased(CallEvent, name="ev_elig")
+        ev_prev = aliased(CallEvent, name="ev_prev")
+        ev_proc = aliased(CallEvent, name="ev_proc")
+
+        prev_evaluated_lateral = (
+            select(literal(1).label("prev_ok"))
             .where(
-                ev_eval.call_session_id == CallSession.id,
-                ev_eval.processing_status == ProcessingStatus.EVALUATED.value,
-                ev_eval.sequence_number < ev_elig.sequence_number,
+                ev_prev.call_session_id == ev_elig.call_session_id,
+                ev_prev.processing_status == ProcessingStatus.EVALUATED.value,
+                ev_prev.sequence_number == ev_elig.sequence_number - 1,
             )
-            .correlate(CallSession, ev_elig)
-            .scalar_subquery()
-        )
-        eligible_event_exists = (
-            select(literal(1))
-            .select_from(ev_elig)
-            .where(
-                ev_elig.call_session_id == CallSession.id,
-                self._eligible_row_filter_for(ev_elig, func.clock_timestamp()),
-                evaluated_prefix_count == ev_elig.sequence_number,
-            )
-            .correlate(CallSession)
-            .exists()
+            .limit(1)
+            .lateral("ev_prev_check")
         )
         active_processing_exists = (
             select(literal(1))
             .select_from(ev_proc)
             .where(
-                ev_proc.call_session_id == CallSession.id,
+                ev_proc.call_session_id == ev_elig.call_session_id,
                 ev_proc.processing_status == ProcessingStatus.PROCESSING.value,
             )
-            .correlate(CallSession)
+            .correlate(ev_elig)
             .exists()
         )
 
+        stmt = (
+            select(CallSession)
+            .select_from(ev_elig)
+            .join(CallSession, CallSession.id == ev_elig.call_session_id)
+            .outerjoin(prev_evaluated_lateral, ev_elig.sequence_number > 0)
+            .where(
+                or_(
+                    ev_elig.sequence_number == 0,
+                    prev_evaluated_lateral.c.prev_ok.is_not(None),
+                ),
+                ~active_processing_exists,
+            )
+        )
+
+        if status == ProcessingStatus.FAILED:
+            stmt = stmt.where(
+                ev_elig.processing_status == ProcessingStatus.FAILED.value,
+                ev_elig.retry_count <= self.max_event_retries,
+                or_(
+                    ev_elig.failure_kind.is_(None),
+                    ev_elig.failure_kind != FailureKind.PERMANENT.value,
+                ),
+                or_(
+                    ev_elig.next_retry_at.is_(None),
+                    ev_elig.next_retry_at <= func.clock_timestamp(),
+                ),
+            ).order_by(ev_elig.processing_status.asc(), ev_elig.next_retry_at.asc())
+        else:
+            stmt = stmt.where(
+                ev_elig.processing_status == ProcessingStatus.PENDING.value,
+            ).order_by(ev_elig.processing_status.asc(), ev_elig.created_at.asc())
+
+        if skipped_session_ids:
+            stmt = stmt.where(ev_elig.call_session_id.notin_(skipped_session_ids))
+
+        return stmt.limit(1).with_for_update(of=CallSession, skip_locked=True)
+
+    def _claim_postgres_skip_locked(self, worker_id: str) -> ClaimedEvent | None:
+        """Atomically select, lock (`FOR UPDATE SKIP LOCKED`), and claim one eligible event."""
         skipped_session_ids: list[uuid.UUID] = []
         max_attempts = 5
 
         for _ in range(max_attempts):
             with self.session_factory() as session:
-                stmt = (
-                    select(CallSession)
-                    .where(eligible_event_exists, ~active_processing_exists)
-                    .order_by(CallSession.updated_at.asc(), CallSession.id.asc())
-                    .limit(1)
-                    .with_for_update(of=CallSession, skip_locked=True)
+                # Probe retry-due FAILED first (near-zero cost when empty; prevents retry
+                # starvation behind continuous PENDING arrivals), then PENDING in FIFO order.
+                call_session = session.scalar(
+                    self._build_postgres_claim_stmt(
+                        status=ProcessingStatus.FAILED,
+                        skipped_session_ids=skipped_session_ids,
+                    )
                 )
-                if skipped_session_ids:
-                    stmt = stmt.where(CallSession.id.notin_(skipped_session_ids))
-
-                call_session = session.scalar(stmt)
+                if call_session is None:
+                    call_session = session.scalar(
+                        self._build_postgres_claim_stmt(
+                            status=ProcessingStatus.PENDING,
+                            skipped_session_ids=skipped_session_ids,
+                        )
+                    )
                 if call_session is None:
                     session.rollback()
                     return None

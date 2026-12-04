@@ -25,11 +25,13 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from voiceguard.config import Settings
 from voiceguard.db.models import AuditFinding, AuditRun, CallEvent, CallSession
+from voiceguard.domain import ProcessingStatus
 from voiceguard.main import create_app
+from voiceguard.worker.claimer import QueueClaimer, StaleClaimError
 
 PG_URL = os.getenv("VOICEGUARD_TEST_PG_URL")
 
@@ -741,3 +743,119 @@ def test_postgres_no_gap_starvation_with_55_gapped_calls(pg_async_client: TestCl
     finally:
         for _, eng in workers_and_engines:
             eng.dispose()
+
+
+def test_postgres_claim_query_plan_avoids_call_sessions_seq_scan_and_sort(
+    pg_async_client: TestClient,
+) -> None:
+    """Optimized claim query must use index-ordered event scans without call_sessions seq scan."""
+    from sqlalchemy.dialects import postgresql
+
+    engine = pg_async_client.app.state.engine  # type: ignore[union-attr]
+    claimer = QueueClaimer(pg_async_client.app.state.session_factory)  # type: ignore[union-attr]
+
+    for status, expected_idx in (
+        (ProcessingStatus.PENDING, "ix_call_events_status_created"),
+        (ProcessingStatus.FAILED, "ix_call_events_status_next_retry"),
+    ):
+        stmt = claimer._build_postgres_claim_stmt(status=status, skipped_session_ids=[])
+        compiled = stmt.compile(
+            dialect=postgresql.dialect(),
+            compile_kwargs={"literal_binds": True},
+        )
+        with engine.connect() as conn:
+            # Force index-eligibility check even on an empty/tiny disposable *_test database
+            # where PostgreSQL would otherwise pick Seq Scan for a 0-row table.
+            conn.execute(text("SET LOCAL enable_seqscan = off"))
+            plan_text = "\n".join(
+                row[0] for row in conn.execute(text(f"EXPLAIN {compiled}")).all()
+            )
+            conn.rollback()
+        assert "LockRows" in plan_text
+        assert expected_idx in plan_text
+        assert "Seq Scan on call_sessions" not in plan_text
+        assert "Sort Key:" not in plan_text
+
+
+def test_postgres_optimized_claim_ordering_out_of_order_retry_and_fencing(
+    pg_async_client: TestClient,
+) -> None:
+    """Verify multi-event ordering, out-of-order gating, retry eligibility, and fencing."""
+    multi_cid = _call_id("pg-opt-multi")
+    ooo_cid = _call_id("pg-opt-ooo")
+    retry_cid = _call_id("pg-opt-retry")
+    pg_async_client.created_call_ids.extend([multi_cid, ooo_cid, retry_cid])  # type: ignore[attr-defined]
+
+    # 1. Multi-event call (seq 0..3 all PENDING)
+    for seq in range(4):
+        assert pg_async_client.post("/api/v1/events", json=_ev(multi_cid, seq)).status_code == 201
+
+    # 2. Out-of-order call (seq 2 arrives before seq 0 and seq 1)
+    assert pg_async_client.post("/api/v1/events", json=_ev(ooo_cid, 2)).status_code == 201
+    assert pg_async_client.post("/api/v1/events", json=_ev(ooo_cid, 0)).status_code == 201
+
+    # 3. Retry call (seq 0 starts PENDING, then marked FAILED with due next_retry_at)
+    assert pg_async_client.post("/api/v1/events", json=_ev(retry_cid, 0)).status_code == 201
+    session_factory = pg_async_client.app.state.session_factory  # type: ignore[union-attr]
+    with session_factory() as db:
+        retry_ev = db.scalar(
+            select(CallEvent).where(
+                CallEvent.external_call_id == retry_cid, CallEvent.sequence_number == 0
+            )
+        )
+        assert retry_ev is not None
+        retry_ev.processing_status = ProcessingStatus.FAILED.value
+        retry_ev.retry_count = 1
+        retry_ev.failure_kind = "TRANSIENT"
+        retry_ev.next_retry_at = datetime.now(UTC) - timedelta(seconds=5)
+        db.commit()
+
+    worker_a, eng_a = _make_independent_pg_worker("pg-opt-w-a")
+    worker_b, eng_b = _make_independent_pg_worker("pg-opt-w-b")
+    try:
+        # Retry-due FAILED event is prioritized and claimed first.
+        c_retry = worker_a.claimer.claim_next(worker_a.worker_id)
+        assert c_retry is not None
+        assert c_retry.external_call_id == retry_cid
+        assert c_retry.sequence_number == 0
+
+        # Claim fencing: bumping claim_generation invalidates the in-flight claim.
+        with session_factory() as db:
+            ev_row = db.get(CallEvent, c_retry.event_id)
+            assert ev_row is not None
+            ev_row.claim_generation += 1
+            db.commit()
+            with pytest.raises(StaleClaimError):
+                QueueClaimer.assert_claim_active(ev_row, c_retry)
+            # Restore so worker_a can cleanly drain the call.
+            ev_row.claim_generation = c_retry.claim_generation
+            ev_row.processing_status = ProcessingStatus.PENDING.value
+            ev_row.claimed_by = None
+            ev_row.claim_token = None
+            ev_row.lease_expires_at = None
+            db.commit()
+
+        # Competing workers drain multi_cid (0..3 in order), retry_cid (0), and ooo_cid (0 only).
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda w: [w.run_once() for _ in range(10)], [worker_a, worker_b]))
+
+        multi_audit = pg_async_client.get(f"/api/v1/calls/{multi_cid}/audit").json()
+        assert [e["processing_status"] for e in multi_audit["events"]] == ["EVALUATED"] * 4
+
+        retry_audit = pg_async_client.get(f"/api/v1/calls/{retry_cid}/audit").json()
+        assert retry_audit["events"][0]["processing_status"] == "EVALUATED"
+
+        # ooo_cid seq 0 is EVALUATED; seq 2 remains strictly PENDING while seq 1 is missing.
+        ooo_audit = pg_async_client.get(f"/api/v1/calls/{ooo_cid}/audit").json()
+        by_seq = {e["sequence_number"]: e["processing_status"] for e in ooo_audit["events"]}
+        assert by_seq == {0: "EVALUATED", 2: "PENDING"}
+
+        # Delivering missing seq 1 unblocks seq 1 and seq 2 in contiguous order.
+        assert pg_async_client.post("/api/v1/events", json=_ev(ooo_cid, 1)).status_code == 201
+        while worker_a.run_once():
+            pass
+        ooo_final = pg_async_client.get(f"/api/v1/calls/{ooo_cid}/audit").json()
+        assert [e["processing_status"] for e in ooo_final["events"]] == ["EVALUATED"] * 3
+    finally:
+        eng_a.dispose()
+        eng_b.dispose()
