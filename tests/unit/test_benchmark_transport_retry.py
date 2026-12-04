@@ -190,9 +190,7 @@ def test_scheduled_duplicate_replay_after_retry_still_counts_as_replay() -> None
             raise httpx.RemoteProtocolError("EOF", request=request)
         return httpx.Response(200, json=_ingest_response(body, replay=True))
 
-    ok, _ = asyncio.run(
-        _send(runner, state, body, handler, attempt_kind="duplicate_replay")
-    )
+    ok, _ = asyncio.run(_send(runner, state, body, handler, attempt_kind="duplicate_replay"))
     assert ok is True
     assert state.actual_replay_count == 1
 

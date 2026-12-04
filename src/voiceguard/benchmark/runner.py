@@ -427,9 +427,9 @@ class BenchmarkRunner:
                             # an unrecoverable transport failure (would create a silent gap).
                             # Other independent calls continue unaffected.
                             state.unsubmitted_event_count = (
-                                len(items) - state.delivered_sequences.index(
-                                    item.spec.sequence_number
-                                ) - 1
+                                len(items)
+                                - state.delivered_sequences.index(item.spec.sequence_number)
+                                - 1
                             )
                             break
 
@@ -613,9 +613,7 @@ class BenchmarkRunner:
         request_samples: list[RequestSample],
         initial_peak_queue_depth: int | None,
     ) -> int | None:
-        pending_ids = [
-            sid for sid, st in active_states.items() if st.ingestion_error is None
-        ]
+        pending_ids = [sid for sid, st in active_states.items() if st.ingestion_error is None]
         deadline = time.monotonic() + self.config.drain_timeout_seconds
         poll_interval_sec = self.config.poll_interval_ms / 1000.0
         peak_queue = initial_peak_queue_depth
@@ -784,9 +782,7 @@ class BenchmarkRunner:
 
         audit = state.last_audit
         if state.terminal_perf is None or audit is None:
-            counts = Counter(
-                ev.processing_status.value for ev in (audit.events if audit else [])
-            )
+            counts = Counter(ev.processing_status.value for ev in (audit.events if audit else []))
             return ScenarioOutcome(
                 run_id=self.run_id,
                 scenario_id=scenario.scenario_id,
