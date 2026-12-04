@@ -48,11 +48,25 @@ INGESTION_ATTEMPT_KINDS: frozenset[str] = frozenset(
 )
 
 
+CLIENT_KEEPALIVE_EXPIRY_SECONDS: float = 2.0
+MAX_EVENT_POST_ATTEMPTS: int = 2
+TRANSPORT_RETRY_BACKOFF_SECONDS: float = 0.1
+TRANSIENT_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+)
+
+
 def build_httpx_limits(max_concurrency: int) -> httpx.Limits:
-    """Build explicit httpx connection pool limits sized for configured concurrency."""
+    """Build explicit httpx connection pool limits sized for configured concurrency.
+
+    `keepalive_expiry` (2.0s) is deliberately below Uvicorn's 5s server keep-alive timeout so
+    the client retires idle sockets before the server closes them.
+    """
     return httpx.Limits(
         max_connections=max(100, max_concurrency),
         max_keepalive_connections=max(20, max_concurrency),
+        keepalive_expiry=CLIENT_KEEPALIVE_EXPIRY_SECONDS,
     )
 
 
@@ -216,6 +230,8 @@ class _ScenarioRunState:
     reconcile_attempted: bool = False
     reconcile_ready_perf: float | None = None
     ingestion_error: str | None = None
+    transport_incomplete_seq: int | None = None
+    unsubmitted_event_count: int = 0
     terminal_perf: float | None = None
     last_audit: CallAuditResponse | None = None
 
@@ -363,7 +379,7 @@ class BenchmarkRunner:
                         prev_offset_ms = offset_ms
 
                         body = item.request.model_dump(mode="json")
-                        await self._send_event_request(
+                        event_ok = await self._send_event_request(
                             client=client,
                             state=state,
                             seq=item.spec.sequence_number,
@@ -374,25 +390,28 @@ class BenchmarkRunner:
                             request_samples=request_samples,
                         )
 
-                        for _ in range(item.spec.delivery.duplicate_replays):
-                            await self._send_event_request(
-                                client=client,
-                                state=state,
-                                seq=item.spec.sequence_number,
-                                body=body,
-                                attempt_kind="duplicate_replay",
-                                expected_conflict=False,
-                                run_start_perf=run_start_perf,
-                                request_samples=request_samples,
-                            )
+                        if event_ok:
+                            for _ in range(item.spec.delivery.duplicate_replays):
+                                event_ok = await self._send_event_request(
+                                    client=client,
+                                    state=state,
+                                    seq=item.spec.sequence_number,
+                                    body=body,
+                                    attempt_kind="duplicate_replay",
+                                    expected_conflict=False,
+                                    run_start_perf=run_start_perf,
+                                    request_samples=request_samples,
+                                )
+                                if not event_ok:
+                                    break
 
-                        if item.spec.delivery.inject_idempotency_conflict:
+                        if event_ok and item.spec.delivery.inject_idempotency_conflict:
                             conflict_body = dict(body)
                             conflict_body["payload"] = _mutate_payload_for_conflict(
                                 item.spec.event_type,
                                 item.spec.payload,
                             )
-                            await self._send_event_request(
+                            event_ok = await self._send_event_request(
                                 client=client,
                                 state=state,
                                 seq=item.spec.sequence_number,
@@ -402,6 +421,17 @@ class BenchmarkRunner:
                                 run_start_perf=run_start_perf,
                                 request_samples=request_samples,
                             )
+
+                        if not event_ok:
+                            # Sequence integrity: never submit later events for this call after
+                            # an unrecoverable transport failure (would create a silent gap).
+                            # Other independent calls continue unaffected.
+                            state.unsubmitted_event_count = (
+                                len(items) - state.delivered_sequences.index(
+                                    item.spec.sequence_number
+                                ) - 1
+                            )
+                            break
 
             await asyncio.gather(
                 *[
@@ -471,7 +501,8 @@ class BenchmarkRunner:
         expected_conflict: bool,
         run_start_perf: float,
         request_samples: list[RequestSample],
-    ) -> None:
+    ) -> bool:
+        """Send one logical event request; return False only if it is transport-incomplete."""
         t0 = time.perf_counter()
         if attempt_kind == "primary":
             if state.first_submit_perf is None:
@@ -483,14 +514,59 @@ class BenchmarkRunner:
         idempotent_replay: bool | None = None
         error_text: str | None = None
 
-        try:
-            resp = await client.post("/api/v1/events", json=body)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        # Serialize once so every attempt sends byte-identical content (same idempotency key,
+        # same payload). The server treats (external_call_id, idempotency_key, payload hash)
+        # as an idempotent replay (HTTP 200, idempotent_replay=True), never a duplicate event.
+        content = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+
+        attempts = 0
+        original_transport_error: str | None = None
+        transport_outcome = "NO_TRANSPORT_FAILURE"
+        transport_ok = True
+        resp: httpx.Response | None = None
+        elapsed_ms = 0.0
+
+        while True:
+            attempts += 1
+            try:
+                resp = await client.post("/api/v1/events", content=content, headers=headers)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                if original_transport_error is not None:
+                    transport_outcome = "RECOVERED_AFTER_RETRY"
+                break
+            except TRANSIENT_TRANSPORT_ERRORS as exc:
+                err = f"{type(exc).__name__}: {exc}"
+                if original_transport_error is None:
+                    original_transport_error = err
+                if attempts < MAX_EVENT_POST_ATTEMPTS:
+                    await asyncio.sleep(TRANSPORT_RETRY_BACKOFF_SECONDS)
+                    continue
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                error_text = f"TRANSPORT_INCOMPLETE after {attempts} attempts: {err}"
+                transport_outcome = "TRANSPORT_INCOMPLETE"
+                transport_ok = False
+                state.ingestion_error = state.ingestion_error or error_text
+                state.transport_incomplete_seq = seq
+                break
+            except Exception as exc:
+                # Non-transient failures (timeouts, connect errors, etc.) are never retried.
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                error_text = f"{type(exc).__name__}: {exc}"
+                if state.ingestion_error is None:
+                    state.ingestion_error = error_text
+                break
+
+        if resp is not None:
             http_status = resp.status_code
             if resp.status_code in (200, 201):
                 parsed = EventIngestResponse.model_validate(resp.json())
                 idempotent_replay = parsed.idempotent_replay
-                if parsed.idempotent_replay:
+                # A primary request recovered by retry may legitimately come back as a replay
+                # (first attempt persisted before the connection dropped); that is a transport
+                # artifact, not a scenario-defined duplicate replay.
+                retry_artifact = attempt_kind == "primary" and attempts > 1
+                if parsed.idempotent_replay and not retry_artifact:
                     state.actual_replay_count += 1
             elif resp.status_code == 409:
                 if expected_conflict:
@@ -503,11 +579,6 @@ class BenchmarkRunner:
                 error_text = f"HTTP {resp.status_code}: {resp.text[:200]}"
                 if state.ingestion_error is None:
                     state.ingestion_error = error_text
-        except Exception as exc:
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            error_text = f"{type(exc).__name__}: {exc}"
-            if state.ingestion_error is None:
-                state.ingestion_error = error_text
 
         request_samples.append(
             RequestSample(
@@ -522,8 +593,16 @@ class BenchmarkRunner:
                 expected_conflict=expected_conflict,
                 error=error_text,
                 submitted_offset_ms=round((t0 - run_start_perf) * 1000.0, 3),
+                attempts=attempts,
+                transport_retries=attempts - 1,
+                successful_transport_retries=(
+                    1 if transport_outcome == "RECOVERED_AFTER_RETRY" else 0
+                ),
+                original_transport_error=original_transport_error,
+                transport_outcome=transport_outcome,  # type: ignore[arg-type]
             )
         )
+        return transport_ok
 
     async def _drain_scenarios(
         self,
@@ -698,6 +777,9 @@ class BenchmarkRunner:
                 actual_conflict_count=state.actual_conflict_count,
                 invariant_failures=[f"ingestion_error: {state.ingestion_error}"],
                 error=state.ingestion_error,
+                transport_incomplete=state.transport_incomplete_seq is not None,
+                transport_failed_sequence=state.transport_incomplete_seq,
+                unsubmitted_event_count=state.unsubmitted_event_count,
             )
 
         audit = state.last_audit
@@ -873,6 +955,24 @@ class BenchmarkRunner:
                 elif sample.error is not None:
                     unexpected_errors += 1
 
+        total_http_attempts = sum(s.attempts for s in request_samples)
+        transport_retry_count = sum(s.transport_retries for s in request_samples)
+        successful_transport_retries = sum(s.successful_transport_retries for s in request_samples)
+        transport_incomplete_events = sum(
+            1 for s in request_samples if s.transport_outcome == "TRANSPORT_INCOMPLETE"
+        )
+        logical_events_accepted = sum(
+            1
+            for s in request_samples
+            if s.attempt_kind == "primary" and s.http_status in (200, 201)
+        )
+        logical_calls_completed = sum(1 for o in outcomes if o.status == "COMPLETED")
+        transport_incomplete_calls = sum(1 for o in outcomes if o.transport_incomplete)
+        unsubmitted_events = sum(o.unsubmitted_event_count for o in outcomes)
+        ingest_http_attempts = sum(
+            s.attempts for s in request_samples if s.attempt_kind in INGESTION_ATTEMPT_KINDS
+        )
+
         evaluated_count = sum(o.evaluated_event_count for o in outcomes)
         dead_letter_count = sum(o.dead_letter_event_count for o in outcomes)
         failed_count = sum(o.failed_event_count for o in outcomes)
@@ -927,6 +1027,15 @@ class BenchmarkRunner:
             expected_http_conflict_count=expected_conflicts,
             unexpected_error_count=unexpected_errors,
             network_error_count=network_errors,
+            logical_calls_completed=logical_calls_completed,
+            logical_events_accepted=logical_events_accepted,
+            total_http_attempts=total_http_attempts,
+            transport_retry_count=transport_retry_count,
+            successful_transport_retries=successful_transport_retries,
+            transport_incomplete_event_count=transport_incomplete_events,
+            transport_incomplete_call_count=transport_incomplete_calls,
+            unsubmitted_event_count=unsubmitted_events,
+            http_attempt_throughput_rps=round(ingest_http_attempts / ingestion_duration_sec, 3),
             run_event_status_counts={
                 ProcessingStatus.EVALUATED.value: evaluated_count,
                 ProcessingStatus.DEAD_LETTER.value: dead_letter_count,

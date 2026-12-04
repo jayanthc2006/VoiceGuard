@@ -49,6 +49,15 @@ class RequestSample(BaseModel):
     expected_conflict: bool = False
     error: str | None = None
     submitted_offset_ms: float = Field(ge=0.0)
+    # Transport-retry observability (one sample == one logical request; retries never
+    # create additional samples, so logical throughput stays separate from HTTP attempts).
+    attempts: int = Field(default=1, ge=1)
+    transport_retries: int = Field(default=0, ge=0)
+    successful_transport_retries: int = Field(default=0, ge=0)
+    original_transport_error: str | None = None
+    transport_outcome: Literal[
+        "NO_TRANSPORT_FAILURE", "RECOVERED_AFTER_RETRY", "TRANSPORT_INCOMPLETE"
+    ] = "NO_TRANSPORT_FAILURE"
 
 
 class ScenarioOutcome(BaseModel):
@@ -81,6 +90,9 @@ class ScenarioOutcome(BaseModel):
     reconcile_status: str | None = None
     invariant_failures: list[str] = Field(default_factory=list)
     error: str | None = None
+    transport_incomplete: bool = False
+    transport_failed_sequence: int | None = None
+    unsubmitted_event_count: int = Field(default=0, ge=0)
 
 
 class LatencySummary(BaseModel):
@@ -225,5 +237,15 @@ class BenchmarkSummary(BaseModel):
     expected_http_conflict_count: int = Field(ge=0)
     unexpected_error_count: int = Field(ge=0)
     network_error_count: int = Field(ge=0)
+    # Transport retry accounting (logical vs. HTTP-attempt measures kept separate).
+    logical_calls_completed: int = Field(default=0, ge=0)
+    logical_events_accepted: int = Field(default=0, ge=0)
+    total_http_attempts: int = Field(default=0, ge=0)
+    transport_retry_count: int = Field(default=0, ge=0)
+    successful_transport_retries: int = Field(default=0, ge=0)
+    transport_incomplete_event_count: int = Field(default=0, ge=0)
+    transport_incomplete_call_count: int = Field(default=0, ge=0)
+    unsubmitted_event_count: int = Field(default=0, ge=0)
+    http_attempt_throughput_rps: float = Field(default=0.0, ge=0.0)
     run_event_status_counts: dict[str, int]
     scoring: ScoringReport
