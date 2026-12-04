@@ -7,6 +7,7 @@ from voiceguard.db.models import (
     CallEvent,
     CallSession,
     PolicyVersion,
+    WorkerHeartbeat,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "CallEvent",
     "CallSession",
     "PolicyVersion",
+    "WorkerHeartbeat",
 ]

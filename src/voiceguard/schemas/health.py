@@ -12,9 +12,12 @@ class HealthResponse(BaseModel):
 
 
 class ReadinessResponse(BaseModel):
-    """Readiness response detailing database and critical policy availability."""
+    """Readiness response detailing database, critical policy, and worker availability."""
 
     status: str
     database_ready: bool
     critical_policy_ready: bool
     active_policy_version: str | None = None
+    audit_mode: str = "sync"
+    worker_ready: bool | None = None
+    active_workers: int = 0

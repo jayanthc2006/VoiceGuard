@@ -465,3 +465,16 @@ def test_failed_event_prevents_final_authorization(client: TestClient) -> None:
     body = _reconcile(client, "gap-failed-final")
     assert body["events_evaluated"] == 2  # seqs 0 and 1
     assert body["authorization"] == "UNDECIDED"
+
+
+def test_processing_prefix_yields_prefix_not_ready_and_undecided(client: TestClient) -> None:
+    """An active PROCESSING event in the prefix must not be escalated as an abandoned gap."""
+    client.post("/api/v1/events", json=_event(0, call_id="gap-proc-prefix"))
+    client.post("/api/v1/events", json=_event(2, call_id="gap-proc-prefix"))
+    _mark_status(client, "gap-proc-prefix", 0, ProcessingStatus.PROCESSING.value)
+    _force_blocked_since(client, "gap-proc-prefix", idle_seconds=120)
+
+    body = _reconcile(client, "gap-proc-prefix")
+    assert body["status"] == "PREFIX_NOT_READY"
+    assert body["missing_sequence"] == 0
+    assert body["authorization"] == "UNDECIDED"

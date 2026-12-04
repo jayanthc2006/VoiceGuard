@@ -48,6 +48,7 @@ class ProcessingStatus(StrEnum):
     """Lifecycle status of an ingested call event."""
 
     PENDING = "PENDING"
+    PROCESSING = "PROCESSING"
     EVALUATED = "EVALUATED"
     FAILED = "FAILED"
 

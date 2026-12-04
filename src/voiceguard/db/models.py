@@ -66,6 +66,13 @@ class CallEvent(TimestampMixin, Base):
             name="uq_call_events_call_sequence",
         ),
         Index("ix_call_events_status_created", "processing_status", "created_at"),
+        Index("ix_call_events_status_lease", "processing_status", "lease_expires_at"),
+        Index(
+            "ix_call_events_session_status_seq",
+            "call_session_id",
+            "processing_status",
+            "sequence_number",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -92,6 +99,15 @@ class CallEvent(TimestampMixin, Base):
     event_decision: Mapped[str | None] = mapped_column(String(16), nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    claimed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    claim_token: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    claim_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
 
     call_session: Mapped[CallSession] = relationship(back_populates="events")
     findings: Mapped[list["AuditFinding"]] = relationship(back_populates="call_event")
@@ -194,3 +210,23 @@ class AuditRun(TimestampMixin, Base):
     call_session: Mapped[CallSession] = relationship(back_populates="audit_runs")
     call_event: Mapped[CallEvent] = relationship(back_populates="audit_runs")
     policy_version: Mapped[PolicyVersion | None] = relationship(back_populates="audit_runs")
+
+
+class WorkerHeartbeat(TimestampMixin, Base):
+    """Durable liveness and progress heartbeat for background auditing workers."""
+
+    __tablename__ = "worker_heartbeats"
+
+    worker_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_heartbeat_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
+    processed_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    failed_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -1,5 +1,6 @@
 """Integration tests for health, readiness, policy endpoints, metrics, and Alembic."""
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from alembic import command
@@ -7,6 +8,7 @@ from alembic.config import Config
 from fastapi.testclient import TestClient
 
 from voiceguard.config import Settings
+from voiceguard.db.models import WorkerHeartbeat
 from voiceguard.main import create_app
 
 
@@ -22,6 +24,60 @@ def test_health_and_readiness_endpoints(client: TestClient) -> None:
     assert body["database_ready"] is True
     assert body["critical_policy_ready"] is True
     assert body["active_policy_version"] == "v1.0.0"
+    assert body["audit_mode"] == "sync"
+    assert body["worker_ready"] is None
+
+
+def test_async_readiness_degrades_without_healthy_worker(db_url: str) -> None:
+    settings = Settings(
+        env="test",
+        database_url=db_url,
+        fail_closed=True,
+        audit_mode="async",
+        worker_heartbeat_stale_seconds=15,
+    )
+    app = create_app(settings=settings, init_schema=False, seed_default_policy=True)
+    with TestClient(app) as async_client:
+        degraded = async_client.get("/ready")
+        assert degraded.status_code == 503
+        body = degraded.json()
+        assert body["status"] == "degraded"
+        assert body["database_ready"] is True
+        assert body["critical_policy_ready"] is True
+        assert body["audit_mode"] == "async"
+        assert body["worker_ready"] is False
+        assert body["active_workers"] == 0
+
+        now = datetime.now(UTC)
+        with app.state.session_factory() as session:
+            session.add(
+                WorkerHeartbeat(
+                    worker_id="worker-ready-1",
+                    status="RUNNING",
+                    started_at=now,
+                    last_heartbeat_at=now,
+                )
+            )
+            session.commit()
+
+        healthy = async_client.get("/ready")
+        assert healthy.status_code == 200
+        h_body = healthy.json()
+        assert h_body["status"] == "ready"
+        assert h_body["worker_ready"] is True
+        assert h_body["active_workers"] == 1
+
+        # Stale heartbeat returns degraded 503 again
+        with app.state.session_factory() as session:
+            hb = session.get(WorkerHeartbeat, "worker-ready-1")
+            assert hb is not None
+            hb.last_heartbeat_at = now - timedelta(seconds=60)
+            session.commit()
+
+        stale = async_client.get("/ready")
+        assert stale.status_code == 503
+        assert stale.json()["status"] == "degraded"
+        assert stale.json()["worker_ready"] is False
 
 
 def test_readiness_returns_503_when_no_active_policy(db_url: str) -> None:

@@ -1,6 +1,7 @@
 """Application configuration management using Pydantic settings."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -35,6 +36,15 @@ class Settings(BaseSettings):
     max_event_retries: int = Field(default=3, ge=0, le=20)
     max_clock_skew_seconds: int = Field(default=300, ge=0, le=86400)
     gap_timeout_seconds: int = Field(default=30, ge=0, le=86400)
+
+    audit_mode: Literal["sync", "async"] = "sync"
+    worker_poll_interval_ms: int = Field(default=100, ge=10, le=60000)
+    worker_lease_seconds: int = Field(default=30, ge=1, le=3600)
+    worker_heartbeat_interval_seconds: int = Field(default=5, ge=1, le=300)
+    worker_heartbeat_stale_seconds: int = Field(default=15, ge=1, le=3600)
+    worker_stale_lease_sweep_seconds: int = Field(default=5, ge=1, le=3600)
+    worker_shutdown_grace_seconds: int = Field(default=10, ge=1, le=300)
+    worker_db_pool_size: int = Field(default=5, ge=1, le=100)
 
 
 @lru_cache(maxsize=1)

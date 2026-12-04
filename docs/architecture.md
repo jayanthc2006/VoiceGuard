@@ -203,6 +203,8 @@ The `reconcile` response exposes the distinction **without changing the schema o
 
 A schema/default change was deliberately not made: `ALLOW` is a meaningful accumulator default for every existing consumer (`/events`, `/audit`, unique constraints and monotonic tests), and changing the DB default would require a migration and re-baselining of the Milestone 1 tests for no correctness gain. Should a first-class authorization column be required later, it needs its own migration and an explicit lifecycle (`UNDECIDED → ALLOW/REVIEW/DENY`).
 
+In M2.1 `async` audit mode (`VOICEGUARD_AUDIT_MODE=async`), `POST /api/v1/events` performs only synchronous deterministic critical pre-checks before returning `processing_status="PENDING"` and `event_decision=null` for events awaiting background contextual evaluation. Because `call_decision` mirrors `CallSession.highest_decision` (the untouched `ALLOW` accumulator default), consumers must not interpret `call_decision="ALLOW"` as provisional or finalized authorization while `processing_status="PENDING"` and `event_decision=null`.
+
 ---
 
 ## 9. Concurrency Layering (intentional)

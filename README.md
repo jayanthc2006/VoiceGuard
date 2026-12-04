@@ -88,6 +88,16 @@ copy .env.example .env
 
 Interactive OpenAPI docs are available at `http://localhost:8000/docs`.
 
+### 5. Start the Background Auditing Worker (M2.1 Async Mode)
+
+By default, `VOICEGUARD_AUDIT_MODE=sync` preserves synchronous M1 evaluation. Set `VOICEGUARD_AUDIT_MODE=async` on the API and run one background auditing worker instance:
+
+```powershell
+.\.venv\Scripts\python.exe -m voiceguard.worker
+```
+
+> **M2.1 Scope:** Deployment supports one active worker instance. Multi-worker parallel claiming (`SKIP LOCKED`) belongs to M2.3; automatic retry backoff belongs to M2.2.
+
 ---
 
 ## Docker Development Environment
@@ -100,7 +110,8 @@ docker compose up --build
 
 Services defined in `compose.yaml`:
 - `postgres`: `postgres:17-alpine` with `pg_isready` healthcheck
-- `api`: VoiceGuard FastAPI service running `alembic upgrade head` then `uvicorn` on port `8000`
+- `api`: VoiceGuard FastAPI service running `alembic upgrade head` then `uvicorn` on port `8000` (`VOICEGUARD_AUDIT_MODE=sync` by default)
+- `worker`: Single-instance background auditing worker running `python -m voiceguard.worker`
 
 ---
 

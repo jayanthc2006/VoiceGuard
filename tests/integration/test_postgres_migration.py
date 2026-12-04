@@ -23,13 +23,21 @@ from sqlalchemy import create_engine, inspect, text
 
 PG_URL = os.getenv("VOICEGUARD_TEST_PG_URL")
 ALLOW_ANY_DB = os.getenv("VOICEGUARD_TEST_PG_ALLOW_ANY_DB") == "1"
-HEAD_REVISION = "0001_initial_schema"
+HEAD_REVISION = "0002_worker_queue_and_heartbeats"
 EXPECTED_TABLES = {
     "call_sessions",
     "call_events",
     "policy_versions",
     "audit_findings",
     "audit_runs",
+    "worker_heartbeats",
+}
+EXPECTED_WORKER_EVENT_COLUMNS = {
+    "claimed_by",
+    "claimed_at",
+    "lease_expires_at",
+    "claim_token",
+    "claim_generation",
 }
 EXPECTED_UNIQUE_CONSTRAINTS = {
     "uq_call_sessions_external_call_id",
@@ -109,7 +117,10 @@ def test_postgres_migration_upgrade_reaches_head_with_expected_schema(
         }
         assert EXPECTED_UNIQUE_CONSTRAINTS <= unique_names
 
-        for table in EXPECTED_TABLES - {"policy_versions"}:
+        call_event_columns = {col["name"] for col in inspector.get_columns("call_events")}
+        assert EXPECTED_WORKER_EVENT_COLUMNS <= call_event_columns
+
+        for table in EXPECTED_TABLES - {"policy_versions", "worker_heartbeats"}:
             for fk in inspector.get_foreign_keys(table):
                 assert fk["referred_table"] in EXPECTED_TABLES
     finally:
@@ -156,8 +167,39 @@ def test_postgres_migration_upgrade_from_empty_database() -> None:
                         MigrationContext.configure(conn).get_current_revision()
                         == HEAD_REVISION
                     )
-                tables = set(inspect(engine).get_table_names()) - {"alembic_version"}
+                inspector = inspect(engine)
+                tables = set(inspector.get_table_names()) - {"alembic_version"}
                 assert tables == EXPECTED_TABLES
+                cols = {col["name"] for col in inspector.get_columns("call_events")}
+                assert EXPECTED_WORKER_EVENT_COLUMNS <= cols
+            finally:
+                engine.dispose()
+
+            # Verify 0002 downgrade cleanly removes worker table and lease columns,
+            # then re-upgrade to head inside the throwaway database.
+            command.downgrade(cfg, "0001_initial_schema")
+            engine = create_engine(temp_url)
+            try:
+                with engine.connect() as conn:
+                    assert (
+                        MigrationContext.configure(conn).get_current_revision()
+                        == "0001_initial_schema"
+                    )
+                inspector = inspect(engine)
+                assert "worker_heartbeats" not in set(inspector.get_table_names())
+                cols = {col["name"] for col in inspector.get_columns("call_events")}
+                assert EXPECTED_WORKER_EVENT_COLUMNS.isdisjoint(cols)
+            finally:
+                engine.dispose()
+
+            command.upgrade(cfg, "head")
+            engine = create_engine(temp_url)
+            try:
+                with engine.connect() as conn:
+                    assert (
+                        MigrationContext.configure(conn).get_current_revision()
+                        == HEAD_REVISION
+                    )
             finally:
                 engine.dispose()
         finally:

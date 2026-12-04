@@ -3,12 +3,14 @@
 import math
 import time
 from collections import deque
+from datetime import timedelta
 from threading import Lock
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from voiceguard.db.models import CallEvent
+from voiceguard.db.models import AuditRun, CallEvent, WorkerHeartbeat
+from voiceguard.db.session import db_now_utc
 from voiceguard.domain import Decision, ProcessingStatus
 from voiceguard.schemas.metrics import ObservabilityMetricsResponse
 
@@ -64,8 +66,13 @@ class MetricsCollector:
             else:
                 self._fn += 1
 
-    def snapshot(self, session: Session) -> ObservabilityMetricsResponse:
-        """Combine live database queue/event counts with in-process latency and quality stats."""
+    def snapshot(
+        self,
+        session: Session,
+        *,
+        worker_heartbeat_stale_seconds: int = 15,
+    ) -> ObservabilityMetricsResponse:
+        """Combine live database queue/worker counts with latency and quality stats."""
         total_events = int(session.scalar(select(func.count(CallEvent.id))) or 0)
         evaluated_events = int(
             session.scalar(
@@ -91,12 +98,40 @@ class MetricsCollector:
             )
             or 0
         )
+        processing_events = int(
+            session.scalar(
+                select(func.count(CallEvent.id)).where(
+                    CallEvent.processing_status == ProcessingStatus.PROCESSING.value
+                )
+            )
+            or 0
+        )
+        cutoff = db_now_utc(session) - timedelta(seconds=worker_heartbeat_stale_seconds)
+        active_workers = int(
+            session.scalar(
+                select(func.count(WorkerHeartbeat.worker_id)).where(
+                    WorkerHeartbeat.status == "RUNNING",
+                    WorkerHeartbeat.last_heartbeat_at >= cutoff,
+                )
+            )
+            or 0
+        )
 
         with self._lock:
             latencies = sorted(self._latencies_ms)
             elapsed = max(time.monotonic() - self._started_monotonic, 1e-6)
             throughput = round(self._evaluated_total / elapsed, 4)
             tp, fp, tn, fn = self._tp, self._fp, self._tn, self._fn
+
+        # In async mode, evaluations occur in the separate worker process, so fall back
+        # to recent persisted AuditRun latencies when in-process samples are empty.
+        if not latencies:
+            db_latencies = session.scalars(
+                select(AuditRun.latency_ms)
+                .order_by(AuditRun.created_at.desc())
+                .limit(1000)
+            ).all()
+            latencies = sorted(float(v) for v in db_latencies)
 
         labeled_samples = tp + fp + tn + fn
         accuracy = round((tp + tn) / labeled_samples, 4) if labeled_samples > 0 else None
@@ -108,6 +143,8 @@ class MetricsCollector:
             evaluated_events=evaluated_events,
             failed_events=failed_events,
             pending_queue_depth=pending_queue_depth,
+            processing_events=processing_events,
+            active_workers=active_workers,
             throughput_events_per_sec=throughput,
             latency_ms_p50=_percentile(latencies, 50.0),
             latency_ms_p95=_percentile(latencies, 95.0),

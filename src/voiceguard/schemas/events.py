@@ -69,15 +69,39 @@ class FindingOut(BaseModel):
 
 
 class EventIngestResponse(BaseModel):
-    """Result of ingesting and auditing a single call event."""
+    """Result of ingesting and auditing a single call event.
+
+    In `async` audit mode, `processing_status="PENDING"` and `event_decision=None`
+    indicate that full contextual evaluation has not completed yet. Consumers must
+    not interpret the initial `call_decision="ALLOW"` accumulator default as a
+    finalized authorization verdict.
+    """
 
     event_id: uuid.UUID
     call_session_id: uuid.UUID
     external_call_id: str
     sequence_number: int
-    processing_status: ProcessingStatus
-    event_decision: Decision | None
-    call_decision: Decision
+    processing_status: ProcessingStatus = Field(
+        description=(
+            "Lifecycle status of the event. In async mode, PENDING indicates that "
+            "background contextual evaluation has not completed."
+        )
+    )
+    event_decision: Decision | None = Field(
+        description=(
+            "Authoritative decision for this event once evaluated, or null while "
+            "PENDING contextual evaluation (unless a critical deterministic check "
+            "already returned DENY/REVIEW)."
+        )
+    )
+    call_decision: Decision = Field(
+        description=(
+            "Monotonic call-level severity accumulator (DENY > REVIEW > ALLOW), not a "
+            "finalized authorization verdict. Its initial default is ALLOW; when "
+            "processing_status is PENDING and event_decision is null, consumers must "
+            "not treat call_decision=ALLOW as safety authorization."
+        )
+    )
     idempotent_replay: bool
     findings: list[FindingOut]
 

@@ -1,6 +1,7 @@
 """Database engine, session lifecycle, and connectivity probes."""
 
 from collections.abc import Generator
+from datetime import UTC, datetime
 
 from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -67,3 +68,26 @@ def get_db_session(session_factory: sessionmaker[Session]) -> Generator[Session,
         yield session
     finally:
         session.close()
+
+
+def db_now_utc(session: Session) -> datetime:
+    """Return current database server time as a timezone-aware UTC datetime.
+
+    Uses PostgreSQL `clock_timestamp()` (NOT `NOW()`) so the timestamp reflects the
+    instant after any row lock is acquired rather than transaction start time.
+    On SQLite, uses `strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')` for millisecond UTC
+    precision without relying on host wall clocks.
+    """
+    dialect = session.bind.dialect.name if session.bind is not None else "sqlite"
+    if dialect == "sqlite":
+        raw = session.execute(
+            text("SELECT strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')")
+        ).scalar_one()
+        return datetime.fromisoformat(str(raw)).astimezone(UTC)
+
+    value = session.execute(text("SELECT clock_timestamp()")).scalar_one()
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)

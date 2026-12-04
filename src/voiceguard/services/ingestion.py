@@ -271,10 +271,19 @@ class EventIngestionService:
     ) -> None:
         """Evaluate contiguous events in ascending zero-based sequence_number order.
 
-        Out-of-order events undergo immediate deterministic critical checks so unsafe
-        actions are never silently allowed, while full contextual evaluation waits in
-        PENDING until all preceding sequence numbers are EVALUATED.
+        In `async` audit mode, ingestion runs only critical deterministic pre-checks
+        synchronously (so unsafe actions are never silently authorized) and leaves the
+        event in `PENDING` for the background auditing worker to drain in sequence order.
+
+        In `sync` audit mode (default), out-of-order events undergo immediate
+        deterministic critical checks while contiguous events drain synchronously.
         """
+        if self.audit_coordinator.settings.audit_mode == "async":
+            self.audit_coordinator.evaluate_event(
+                session, call_session, target_event, allow_contextual=False
+            )
+            return
+
         expected_next = next_expected_sequence(session, call_session.id)
 
         if target_event.sequence_number != expected_next:

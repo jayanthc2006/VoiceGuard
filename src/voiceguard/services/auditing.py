@@ -13,6 +13,7 @@ from voiceguard.config import Settings
 from voiceguard.db.models import AuditFinding, AuditRun, CallEvent, CallSession, PolicyVersion
 from voiceguard.domain import Actor, Decision, EventType, ProcessingStatus, Severity
 from voiceguard.policy import (
+    EvaluationResult,
     FailClosedPolicyCoordinator,
     PolicyContext,
     RuleFinding,
@@ -72,6 +73,25 @@ class GapReconciliationResult:
     # derived, non-persisted verdict that stays UNDECIDED until the call is finalised.
     events_evaluated: int = 0
     authorization: str = "UNDECIDED"
+
+
+@dataclass(frozen=True)
+class PreparedEvaluation:
+    """Detached snapshot of an event, its prior history, and the pinned PolicyVersion."""
+
+    call_session_id: UUID
+    event_id: UUID
+    context: PolicyContext
+    policy_id: UUID | None
+    policy: PolicyVersion | None
+
+
+def _clear_lease_fields(event: CallEvent) -> None:
+    """Clear active worker lease fields while preserving monotonic claim_generation."""
+    event.claimed_by = None
+    event.claimed_at = None
+    event.lease_expires_at = None
+    event.claim_token = None
 
 
 class AuditCoordinator:
@@ -379,16 +399,178 @@ class AuditCoordinator:
             expected_next += 1
         return evaluated_now
 
+    def prepare_evaluation(
+        self,
+        session: Session,
+        call_session_id: UUID,
+        event_id: UUID,
+    ) -> PreparedEvaluation | None:
+        """Load event, ordered call history, and pin the active PolicyVersion once."""
+        event = session.get(CallEvent, event_id)
+        if event is None or event.call_session_id != call_session_id:
+            return None
+
+        policy = resolve_policy_version(session, self.settings)
+        history_rows = session.scalars(
+            select(CallEvent)
+            .where(
+                CallEvent.call_session_id == call_session_id,
+                CallEvent.sequence_number < event.sequence_number,
+            )
+            .order_by(CallEvent.sequence_number.asc())
+        ).all()
+        history = tuple(
+            {
+                "sequence_number": row.sequence_number,
+                "event_type": row.event_type,
+                "actor": row.actor,
+                "payload": row.payload_json,
+                "event_decision": row.event_decision,
+            }
+            for row in history_rows
+        )
+        context = PolicyContext(
+            external_call_id=event.external_call_id,
+            sequence_number=event.sequence_number,
+            event_type=EventType(event.event_type),
+            actor=Actor(event.actor),
+            payload=dict(event.payload_json),
+            history=history,
+        )
+        policy_snapshot: PolicyVersion | None = None
+        if policy is not None:
+            policy_snapshot = PolicyVersion(
+                id=policy.id,
+                policy_name=policy.policy_name,
+                version=policy.version,
+                is_active=policy.is_active,
+                is_critical=policy.is_critical,
+                config_json=dict(policy.config_json),
+                config_sha256=policy.config_sha256,
+            )
+        return PreparedEvaluation(
+            call_session_id=call_session_id,
+            event_id=event_id,
+            context=context,
+            policy_id=policy.id if policy is not None else None,
+            policy=policy_snapshot,
+        )
+
+    def run_prepared_evaluation(
+        self,
+        prepared: PreparedEvaluation,
+    ) -> tuple[EvaluationResult, float]:
+        """Execute policy evaluation outside DB locks using the pinned PolicyVersion."""
+        start = time.perf_counter()
+        result = self.policy_coordinator.evaluate(prepared.context, prepared.policy)
+        latency_ms = (time.perf_counter() - start) * 1000.0
+        return result, latency_ms
+
+    def apply_evaluation_result(
+        self,
+        session: Session,
+        call_session: CallSession,
+        event: CallEvent,
+        *,
+        policy_id: UUID | None,
+        result: EvaluationResult,
+        latency_ms: float,
+    ) -> tuple[Decision, list[AuditFinding]]:
+        """Persist a completed worker evaluation under the caller's fenced transaction."""
+        policy = session.get(PolicyVersion, policy_id) if policy_id is not None else None
+        persisted_findings = self._persist_findings(
+            session=session,
+            call_session=call_session,
+            event=event,
+            policy=policy,
+            rule_findings=result.findings,
+        )
+
+        merged_event_decision = Decision.merge(
+            event.event_decision or Decision.ALLOW.value,
+            result.decision,
+        )
+        event.event_decision = merged_event_decision.value
+        event.processing_status = ProcessingStatus.EVALUATED.value
+        event.last_error = None
+        _clear_lease_fields(event)
+
+        call_session.highest_decision = Decision.merge(
+            call_session.highest_decision,
+            result.decision,
+        ).value
+        if event.event_type == EventType.CALL_ENDED.value:
+            call_session.status = "ENDED"
+            call_session.ended_at = event.occurred_at
+
+        run_status = "FAILED" if result.fail_closed_triggered else "SUCCEEDED"
+        session.add(
+            AuditRun(
+                call_session_id=call_session.id,
+                call_event_id=event.id,
+                policy_version_id=policy_id,
+                final_decision=merged_event_decision.value,
+                status=run_status,
+                latency_ms=latency_ms,
+                error_message=(
+                    "CRITICAL_POLICY_UNAVAILABLE" if result.fail_closed_triggered else None
+                ),
+            )
+        )
+        self.metrics.record_evaluation(
+            latency_ms=latency_ms,
+            succeeded=not result.fail_closed_triggered,
+        )
+        return merged_event_decision, persisted_findings
+
+    def apply_evaluation_failure(
+        self,
+        session: Session,
+        call_session: CallSession,
+        event: CallEvent,
+        *,
+        policy_id: UUID | None,
+        error_message: str,
+        latency_ms: float,
+    ) -> Decision:
+        """Persist a genuine policy evaluation failure with fail-closed semantics."""
+        event.retry_count += 1
+        event.processing_status = ProcessingStatus.FAILED.value
+        event.last_error = error_message
+        _clear_lease_fields(event)
+
+        fail_decision = Decision.DENY if self.settings.fail_closed else Decision.REVIEW
+        event.event_decision = Decision.merge(
+            event.event_decision or Decision.ALLOW.value,
+            fail_decision,
+        ).value
+        call_session.highest_decision = Decision.merge(
+            call_session.highest_decision,
+            fail_decision,
+        ).value
+        session.add(
+            AuditRun(
+                call_session_id=call_session.id,
+                call_event_id=event.id,
+                policy_version_id=policy_id,
+                final_decision=fail_decision.value,
+                status="FAILED",
+                latency_ms=latency_ms,
+                error_message=error_message,
+            )
+        )
+        self.metrics.record_evaluation(latency_ms=latency_ms, succeeded=False)
+        return fail_decision
+
     def retry_failed_events(self, session: Session, limit: int = 100) -> int:
         """Re-evaluate recoverable FAILED events up to configured max retries.
 
         Retry never reopens a finished call: events at or beyond a stored `call_ended`
-        sequence are skipped. Ingestion refuses to create such events, so this is a
-        guard for rows that failed *before* the terminal event was accepted — either
-        way, a `call_ended` must not be outrun or duplicated by a retry.
+        sequence are skipped. Acquires `CallSession` row lock on PostgreSQL in consistent
+        order and skips calls currently being processed by an active worker.
         """
-        failed_events = session.scalars(
-            select(CallEvent)
+        failed_candidates = session.execute(
+            select(CallEvent.id, CallEvent.call_session_id)
             .where(
                 CallEvent.processing_status == ProcessingStatus.FAILED.value,
                 CallEvent.retry_count <= self.settings.max_event_retries,
@@ -397,22 +579,47 @@ class AuditCoordinator:
             .limit(limit)
         ).all()
 
+        use_for_update = session.bind is not None and session.bind.dialect.name != "sqlite"
+        events_by_session: dict[UUID, list[UUID]] = {}
+        for event_id, session_id in failed_candidates:
+            events_by_session.setdefault(session_id, []).append(event_id)
+
         recovered = 0
-        touched_sessions: dict[object, CallSession] = {}
-        for ev in failed_events:
-            call_session = session.get(CallSession, ev.call_session_id)
+        for session_id in sorted(events_by_session, key=str):
+            stmt = select(CallSession).where(CallSession.id == session_id)
+            if use_for_update:
+                stmt = stmt.with_for_update()
+            call_session = session.scalar(stmt)
             if call_session is None:
                 continue
-            if self._is_after_terminal_event(session, call_session, ev):
-                # Leave the row FAILED (audit trail intact); it is simply not recoverable.
-                continue
-            self.evaluate_event(session, call_session, ev, allow_contextual=True)
-            if ev.processing_status == ProcessingStatus.EVALUATED.value:
-                recovered += 1
-                touched_sessions[call_session.id] = call_session
 
-        for call_session in touched_sessions.values():
-            self.drain_contiguous_pending(session, call_session)
+            has_active_processing = session.scalar(
+                select(CallEvent.id)
+                .where(
+                    CallEvent.call_session_id == call_session.id,
+                    CallEvent.processing_status == ProcessingStatus.PROCESSING.value,
+                )
+                .limit(1)
+            )
+            if has_active_processing is not None:
+                continue
+
+            session_recovered = False
+            for event_id in events_by_session[session_id]:
+                ev = session.get(CallEvent, event_id)
+                if ev is None or ev.processing_status != ProcessingStatus.FAILED.value:
+                    continue
+                if self._is_after_terminal_event(session, call_session, ev):
+                    # Leave the row FAILED (audit trail intact); it is simply not recoverable.
+                    continue
+                _clear_lease_fields(ev)
+                self.evaluate_event(session, call_session, ev, allow_contextual=True)
+                if ev.processing_status == ProcessingStatus.EVALUATED.value:
+                    recovered += 1
+                    session_recovered = True
+
+            if session_recovered and self.settings.audit_mode == "sync":
+                self.drain_contiguous_pending(session, call_session)
 
         session.commit()
         return recovered
