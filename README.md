@@ -96,7 +96,7 @@ By default, `VOICEGUARD_AUDIT_MODE=sync` preserves synchronous M1 evaluation. Se
 .\.venv\Scripts\python.exe -m voiceguard.worker
 ```
 
-> **M2.1 Scope:** Deployment supports one active worker instance. Multi-worker parallel claiming (`SKIP LOCKED`) belongs to M2.3; automatic retry backoff belongs to M2.2.
+> **M2.3 Multi-Worker Scaling:** PostgreSQL `FOR UPDATE SKIP LOCKED` and the partial unique index `uq_call_events_one_processing_per_session` allow running multiple worker replicas safely (`docker compose up -d --scale worker=3`). Default connection budget: API max `40` (`20 + 20`) + `5` per worker (`3 + 2`).
 
 ---
 
@@ -106,12 +106,14 @@ By default, `VOICEGUARD_AUDIT_MODE=sync` preserves synchronous M1 evaluation. Se
 
 ```bash
 docker compose up --build
+# Or scale workers:
+docker compose up -d --build --scale worker=3
 ```
 
 Services defined in `compose.yaml`:
 - `postgres`: `postgres:17-alpine` with `pg_isready` healthcheck
-- `api`: VoiceGuard FastAPI service running `alembic upgrade head` then `uvicorn` on port `8000` (`VOICEGUARD_AUDIT_MODE=sync` by default)
-- `worker`: Single-instance background auditing worker running `python -m voiceguard.worker`
+- `api`: VoiceGuard FastAPI service running `alembic upgrade head` then `uvicorn` on port `8000` (`VOICEGUARD_AUDIT_MODE=async` in Compose; `Settings` default remains `sync`)
+- `worker`: Scalable background auditing worker running `python -m voiceguard.worker`
 
 ---
 

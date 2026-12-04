@@ -266,10 +266,40 @@ class AuditWorker:
             stmt = stmt.with_for_update()
         return session.scalar(stmt)
 
+    def _wait_for_schema_ready(self) -> bool:
+        """Wait boundedly for Alembic migrations to create required worker tables.
+
+        Prevents scaled workers from crashing during cold start while the API container
+        is running `alembic upgrade head`. Returns False if shutdown was requested first.
+        """
+        deadline = time.monotonic() + self.settings.worker_startup_wait_seconds
+        last_exc: SQLAlchemyError | None = None
+
+        while not self.stop_event.is_set():
+            try:
+                with self.session_factory() as session:
+                    session.scalar(select(WorkerHeartbeat.worker_id).limit(1))
+                    ensure_default_policy_version(session, self.settings)
+                return True
+            except SQLAlchemyError as exc:
+                last_exc = exc
+                if time.monotonic() >= deadline:
+                    raise
+                logger.info(
+                    "Worker %s waiting for database schema readiness (%s)",
+                    self.worker_id,
+                    type(exc).__name__,
+                )
+                self.stop_event.wait(0.5)
+
+        if last_exc is not None and not self.stop_event.is_set():
+            raise last_exc
+        return False
+
     def run_forever(self) -> None:
         """Start worker lifecycle, poll until stop_event is set, and shut down cleanly."""
-        with self.session_factory() as session:
-            ensure_default_policy_version(session, self.settings)
+        if not self._wait_for_schema_ready():
+            return
 
         self.write_heartbeat("STARTING")
         self.claimer.recover_stale_leases()

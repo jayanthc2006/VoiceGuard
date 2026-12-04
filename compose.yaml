@@ -36,13 +36,13 @@ services:
       timeout: 5s
       retries: 5
 
-  # Single-instance background auditing worker (M2.1).
-  # Multi-worker parallel claiming (SKIP LOCKED) is M2.3 scope.
+  # Scalable background auditing worker (M2.3 FOR UPDATE SKIP LOCKED).
+  # Fixed container_name is intentionally omitted so `docker compose up -d --scale worker=N`
+  # can run multiple worker replicas with distinct worker_id heartbeats.
   worker:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: voiceguard-worker
     command: ["python", "-m", "voiceguard.worker"]
     environment:
       VOICEGUARD_ENV: ${VOICEGUARD_ENV:-development}
@@ -50,6 +50,8 @@ services:
       VOICEGUARD_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-voiceguard}:${POSTGRES_PASSWORD:-voiceguard}@postgres:5432/${POSTGRES_DB:-voiceguard}
       VOICEGUARD_FAIL_CLOSED: "true"
       VOICEGUARD_AUDIT_MODE: ${VOICEGUARD_AUDIT_MODE:-async}
+      VOICEGUARD_WORKER_DB_POOL_SIZE: ${VOICEGUARD_WORKER_DB_POOL_SIZE:-3}
+      VOICEGUARD_WORKER_DB_MAX_OVERFLOW: ${VOICEGUARD_WORKER_DB_MAX_OVERFLOW:-2}
     depends_on:
       postgres:
         condition: service_healthy

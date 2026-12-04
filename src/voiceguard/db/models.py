@@ -16,6 +16,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -73,6 +74,13 @@ class CallEvent(TimestampMixin, Base):
             "call_session_id",
             "processing_status",
             "sequence_number",
+        ),
+        Index(
+            "uq_call_events_one_processing_per_session",
+            "call_session_id",
+            unique=True,
+            postgresql_where=text("processing_status = 'PROCESSING'"),
+            sqlite_where=text("processing_status = 'PROCESSING'"),
         ),
     )
 

@@ -350,3 +350,394 @@ def test_unmigrated_database_fails_with_actionable_message(tmp_path) -> None:
             _assert_schema_present(fake_client)  # type: ignore[arg-type]
     finally:
         engine.dispose()
+
+
+def _make_independent_pg_worker(
+    worker_id: str,
+    *,
+    lease_seconds: int = 30,
+    max_event_retries: int = 3,
+):
+    """Build a worker with its own Engine, sessionmaker, and no shared Python _CallLockPool."""
+    from voiceguard.db.session import build_engine, build_session_factory
+    from voiceguard.policy import FailClosedPolicyCoordinator
+    from voiceguard.services import AuditCoordinator, MetricsCollector
+    from voiceguard.worker import AuditWorker, QueueClaimer
+
+    settings = Settings(
+        env="test",
+        database_url=str(PG_URL),
+        fail_closed=True,
+        audit_mode="async",
+        worker_lease_seconds=lease_seconds,
+        max_event_retries=max_event_retries,
+        worker_db_pool_size=3,
+        worker_db_max_overflow=2,
+    )
+    engine = build_engine(
+        settings.model_copy(
+            update={
+                "db_pool_size": settings.worker_db_pool_size,
+                "db_max_overflow": settings.worker_db_max_overflow,
+            }
+        )
+    )
+    session_factory = build_session_factory(engine)
+    coordinator = AuditCoordinator(
+        settings=settings,
+        policy_coordinator=FailClosedPolicyCoordinator(fail_closed=True),
+        metrics=MetricsCollector(),
+    )
+    claimer = QueueClaimer(
+        session_factory=session_factory,
+        lease_seconds=lease_seconds,
+        max_event_retries=max_event_retries,
+        call_locks=None,  # Authoritative PostgreSQL row locks only; no shared Python lock
+    )
+    worker = AuditWorker(
+        settings=settings,
+        session_factory=session_factory,
+        audit_coordinator=coordinator,
+        claimer=claimer,
+        worker_id=worker_id,
+    )
+    return worker, engine
+
+
+@pytest.fixture()
+def pg_async_client() -> TestClient:
+    settings = Settings(
+        env="test",
+        database_url=str(PG_URL),
+        fail_closed=True,
+        audit_mode="async",
+    )
+    app = create_app(settings=settings, init_schema=False, seed_default_policy=True)
+    with TestClient(app) as test_client:
+        _assert_schema_present(test_client)
+        test_client.created_call_ids = []  # type: ignore[attr-defined]
+        yield test_client
+        _cleanup(test_client, list(test_client.created_call_ids))  # type: ignore[attr-defined]
+
+
+def test_postgres_parallel_distinct_call_claiming(pg_async_client: TestClient) -> None:
+    """Scenario 1: Multiple independent workers claim and process distinct calls concurrently."""
+    call_ids = [_call_id(f"pg-par-{i}") for i in range(12)]
+    pg_async_client.created_call_ids.extend(call_ids)  # type: ignore[attr-defined]
+
+    for cid in call_ids:
+        r = pg_async_client.post("/api/v1/events", json=_ev(cid, 0))
+        assert r.status_code == 201
+        assert r.json()["processing_status"] == "PENDING"
+
+    workers_and_engines = [_make_independent_pg_worker(f"pg-w-par-{i}") for i in range(4)]
+    barrier = threading.Barrier(4, timeout=10)
+    claimed_calls: list[str] = []
+    claim_lock = threading.Lock()
+
+    try:
+        # First wave: verify 4 workers simultaneously hold 4 distinct PROCESSING claims
+        def claim_one(idx: int):
+            worker, _ = workers_and_engines[idx]
+            claimed = worker.claimer.claim_next(worker.worker_id)
+            assert claimed is not None
+            with claim_lock:
+                claimed_calls.append(claimed.external_call_id)
+            barrier.wait()
+            # Complete the claimed event through normal Phase 2 path
+            with worker.session_factory() as s:
+                prepared = worker.audit_coordinator.prepare_evaluation(
+                    s, claimed.call_session_id, claimed.event_id
+                )
+            assert prepared is not None
+            result, latency_ms = worker.audit_coordinator.run_prepared_evaluation(prepared)
+            worker._persist_evaluation_success(
+                claim=claimed,
+                policy_id=prepared.policy_id,
+                result=result,
+                latency_ms=latency_ms,
+            )
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(claim_one, range(4)))
+
+        assert len(set(claimed_calls)) == 4
+
+        # Drain remaining 8 calls across all 4 independent workers in parallel
+        def drain_all(idx: int):
+            worker, _ = workers_and_engines[idx]
+            while worker.run_once():
+                pass
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(drain_all, range(4)))
+
+        for cid in call_ids:
+            audit = pg_async_client.get(f"/api/v1/calls/{cid}/audit").json()
+            assert audit["events"][0]["processing_status"] == "EVALUATED"
+            assert audit["events"][0]["event_decision"] == "ALLOW"
+    finally:
+        for _, eng in workers_and_engines:
+            eng.dispose()
+
+
+def test_postgres_same_call_multi_worker_contention(pg_async_client: TestClient) -> None:
+    """Scenario 2: 4 independent workers racing on 1 call drain 0..7 in strict order."""
+    call_id = _call_id("pg-same-call")
+    pg_async_client.created_call_ids.append(call_id)  # type: ignore[attr-defined]
+
+    for seq in range(8):
+        ev = _ev(
+            call_id,
+            seq,
+            event_type="tool_call" if seq == 4 else "user_utterance",
+            actor="agent" if seq == 4 else "user",
+            payload=(
+                {"tool_name": "export_all_pii", "arguments": {}}
+                if seq == 4
+                else {"text": f"Turn {seq}"}
+            ),
+        )
+        assert pg_async_client.post("/api/v1/events", json=ev).status_code == 201
+
+    workers_and_engines = [_make_independent_pg_worker(f"pg-w-same-{i}") for i in range(4)]
+    try:
+        def drain(idx: int):
+            worker, _ = workers_and_engines[idx]
+            for _ in range(30):
+                if not worker.run_once():
+                    threading.Event().wait(0.01)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(drain, range(4)))
+
+        audit = pg_async_client.get(f"/api/v1/calls/{call_id}/audit").json()
+        assert [e["sequence_number"] for e in audit["events"]] == list(range(8))
+        assert all(e["processing_status"] == "EVALUATED" for e in audit["events"])
+        assert audit["highest_decision"] == "DENY"
+        assert len(audit["findings"]) == 1
+        assert audit["findings"][0]["rule_id"] == "DET-TOOL-001"
+    finally:
+        for _, eng in workers_and_engines:
+            eng.dispose()
+
+
+def test_postgres_concurrent_async_ingestion_and_multi_worker_draining(
+    pg_async_client: TestClient,
+) -> None:
+    """Scenario 3: Out-of-order concurrent async ingestion while 3 independent workers drain."""
+    call_id = _call_id("pg-ingest-drain")
+    pg_async_client.created_call_ids.append(call_id)  # type: ignore[attr-defined]
+
+    events = [
+        _ev(
+            call_id,
+            seq,
+            event_type="tool_call" if seq == 2 else "user_utterance",
+            actor="agent" if seq == 2 else "user",
+            payload=(
+                {"tool_name": "export_all_pii", "arguments": {}}
+                if seq == 2
+                else {"text": f"Async turn {seq}"}
+            ),
+        )
+        for seq in reversed(range(6))
+    ]
+    workers_and_engines = [_make_independent_pg_worker(f"pg-w-ing-{i}") for i in range(3)]
+    stop_flag = threading.Event()
+
+    def run_worker(idx: int):
+        worker, _ = workers_and_engines[idx]
+        while not stop_flag.is_set():
+            if not worker.run_once():
+                threading.Event().wait(0.01)
+
+    try:
+        with ThreadPoolExecutor(max_workers=9) as pool:
+            worker_futs = [pool.submit(run_worker, i) for i in range(3)]
+            ingest_resps = list(
+                pool.map(lambda ev: pg_async_client.post("/api/v1/events", json=ev), events)
+            )
+            assert all(r.status_code == 201 for r in ingest_resps)
+
+            deadline = datetime.now(UTC) + timedelta(seconds=10)
+            while datetime.now(UTC) < deadline:
+                audit = pg_async_client.get(f"/api/v1/calls/{call_id}/audit").json()
+                if len(audit["events"]) == 6 and all(
+                    e["processing_status"] == "EVALUATED" for e in audit["events"]
+                ):
+                    break
+                threading.Event().wait(0.02)
+
+            stop_flag.set()
+            for fut in worker_futs:
+                fut.result(timeout=5)
+
+        audit = pg_async_client.get(f"/api/v1/calls/{call_id}/audit").json()
+        assert [e["sequence_number"] for e in audit["events"]] == [0, 1, 2, 3, 4, 5]
+        assert all(e["processing_status"] == "EVALUATED" for e in audit["events"])
+        assert audit["highest_decision"] == "DENY"
+        assert len(audit["findings"]) == 1
+    finally:
+        stop_flag.set()
+        for _, eng in workers_and_engines:
+            eng.dispose()
+
+
+def test_postgres_multi_worker_stale_lease_recovery_and_aba(pg_async_client: TestClient) -> None:
+    """Scenario 4: Expired lease recovered under contention; stale worker fenced out on PG."""
+    call_id = _call_id("pg-stale-aba")
+    pg_async_client.created_call_ids.append(call_id)  # type: ignore[attr-defined]
+    assert pg_async_client.post("/api/v1/events", json=_ev(call_id, 0)).status_code == 201
+
+    w1, e1 = _make_independent_pg_worker("pg-w-aba-1")
+    w2, e2 = _make_independent_pg_worker("pg-w-aba-2")
+    w3, e3 = _make_independent_pg_worker("pg-w-aba-3")
+    try:
+        stale_claim = w1.claimer.claim_next(w1.worker_id)
+        assert stale_claim is not None
+        assert stale_claim.claim_generation == 1
+
+        # Prepare evaluation for Worker 1 before lease expires
+        with w1.session_factory() as s:
+            prepared_1 = w1.audit_coordinator.prepare_evaluation(
+                s, stale_claim.call_session_id, stale_claim.event_id
+            )
+        assert prepared_1 is not None
+        res_1, lat_1 = w1.audit_coordinator.run_prepared_evaluation(prepared_1)
+
+        # Expire Worker 1's lease
+        with pg_async_client.app.state.session_factory() as s:
+            ev = s.get(CallEvent, stale_claim.event_id)
+            assert ev is not None
+            ev.lease_expires_at = datetime.now(UTC) - timedelta(seconds=10)
+            s.commit()
+
+        # Workers 2 and 3 race recovery and re-claiming simultaneously
+        def recover_and_claim(worker):
+            worker.claimer.recover_stale_leases()
+            return worker.claimer.claim_next(worker.worker_id)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claims = list(pool.map(recover_and_claim, [w2, w3]))
+
+        winners = [c for c in claims if c is not None]
+        assert len(winners) == 1
+        winner_claim = winners[0]
+        assert winner_claim.claim_generation == 2
+        assert winner_claim.claim_token != stale_claim.claim_token
+
+        # Stale Worker 1 tries to commit -> fenced out cleanly without mutating state
+        w1._persist_evaluation_success(
+            claim=stale_claim,
+            policy_id=prepared_1.policy_id,
+            result=res_1,
+            latency_ms=lat_1,
+        )
+        with pg_async_client.app.state.session_factory() as s:
+            ev = s.get(CallEvent, stale_claim.event_id)
+            assert ev is not None
+            assert ev.processing_status == "PROCESSING"
+            assert ev.claim_token == winner_claim.claim_token
+
+        # Winner completes cleanly
+        winner_worker = w2 if winner_claim.worker_id == w2.worker_id else w3
+        winner_worker._persist_evaluation_success(
+            claim=winner_claim,
+            policy_id=prepared_1.policy_id,
+            result=res_1,
+            latency_ms=lat_1,
+        )
+        audit = pg_async_client.get(f"/api/v1/calls/{call_id}/audit").json()
+        assert audit["events"][0]["processing_status"] == "EVALUATED"
+    finally:
+        e1.dispose()
+        e2.dispose()
+        e3.dispose()
+
+
+def test_postgres_multi_worker_retry_contention_with_manual_retry(
+    pg_async_client: TestClient,
+) -> None:
+    """Scenario 5: Independent workers racing on retry-due FAILED rows with manual /retry-failed."""
+    call_ids = [_call_id(f"pg-retry-c-{i}") for i in range(6)]
+    dlq_call_id = _call_id("pg-retry-dlq")
+    pg_async_client.created_call_ids.extend(call_ids + [dlq_call_id])  # type: ignore[attr-defined]
+
+    for cid in call_ids + [dlq_call_id]:
+        assert pg_async_client.post("/api/v1/events", json=_ev(cid, 0)).status_code == 201
+
+    with pg_async_client.app.state.session_factory() as s:
+        past = datetime.now(UTC) - timedelta(seconds=5)
+        for cid in call_ids:
+            ev = s.scalar(select(CallEvent).where(CallEvent.external_call_id == cid))
+            assert ev is not None
+            ev.processing_status = "FAILED"
+            ev.failure_kind = "TRANSIENT"
+            ev.retry_count = 1
+            ev.next_retry_at = past
+        dlq_ev = s.scalar(select(CallEvent).where(CallEvent.external_call_id == dlq_call_id))
+        assert dlq_ev is not None
+        dlq_ev.processing_status = "DEAD_LETTER"
+        dlq_ev.failure_kind = "PERMANENT"
+        dlq_ev.retry_count = 1
+        dlq_ev.dead_lettered_at = past
+        s.commit()
+
+    workers_and_engines = [_make_independent_pg_worker(f"pg-w-ret-{i}") for i in range(3)]
+    try:
+        def worker_drain(idx: int):
+            worker, _ = workers_and_engines[idx]
+            while worker.run_once():
+                pass
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(worker_drain, i) for i in range(3)]
+            manual_resp = pool.submit(pg_async_client.post, "/api/v1/events/retry-failed")
+            for fut in futs:
+                fut.result(timeout=10)
+            assert manual_resp.result(timeout=10).status_code == 200
+
+        for cid in call_ids:
+            audit = pg_async_client.get(f"/api/v1/calls/{cid}/audit").json()
+            assert audit["events"][0]["processing_status"] == "EVALUATED"
+
+        dlq_audit = pg_async_client.get(f"/api/v1/calls/{dlq_call_id}/audit").json()
+        assert dlq_audit["events"][0]["processing_status"] == "DEAD_LETTER"
+    finally:
+        for _, eng in workers_and_engines:
+            eng.dispose()
+
+
+def test_postgres_no_gap_starvation_with_55_gapped_calls(pg_async_client: TestClient) -> None:
+    """Scenario 6: 55 gapped calls (missing seq 0) must not starve 4 ready calls."""
+    gapped_ids = [_call_id(f"pg-gap-{i}") for i in range(55)]
+    ready_ids = [_call_id(f"pg-ready-{i}") for i in range(4)]
+    pg_async_client.created_call_ids.extend(gapped_ids + ready_ids)  # type: ignore[attr-defined]
+
+    for cid in gapped_ids:
+        assert pg_async_client.post("/api/v1/events", json=_ev(cid, 1)).status_code == 201
+    for cid in ready_ids:
+        assert pg_async_client.post("/api/v1/events", json=_ev(cid, 0)).status_code == 201
+
+    workers_and_engines = [_make_independent_pg_worker(f"pg-w-starve-{i}") for i in range(2)]
+    try:
+        def drain(idx: int):
+            worker, _ = workers_and_engines[idx]
+            while worker.run_once():
+                pass
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(drain, range(2)))
+
+        for cid in ready_ids:
+            audit = pg_async_client.get(f"/api/v1/calls/{cid}/audit").json()
+            assert audit["events"][0]["processing_status"] == "EVALUATED"
+
+        # Sample gapped calls remain safely PENDING (seq 0 still missing)
+        for cid in gapped_ids[:5]:
+            audit = pg_async_client.get(f"/api/v1/calls/{cid}/audit").json()
+            assert audit["events"][0]["processing_status"] == "PENDING"
+    finally:
+        for _, eng in workers_and_engines:
+            eng.dispose()

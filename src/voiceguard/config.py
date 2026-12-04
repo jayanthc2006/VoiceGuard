@@ -47,7 +47,9 @@ class Settings(BaseSettings):
     worker_heartbeat_stale_seconds: int = Field(default=15, ge=1, le=3600)
     worker_stale_lease_sweep_seconds: int = Field(default=5, ge=1, le=3600)
     worker_shutdown_grace_seconds: int = Field(default=10, ge=1, le=300)
-    worker_db_pool_size: int = Field(default=5, ge=1, le=100)
+    worker_startup_wait_seconds: int = Field(default=30, ge=0, le=300)
+    worker_db_pool_size: int = Field(default=3, ge=1, le=100)
+    worker_db_max_overflow: int = Field(default=2, ge=0, le=100)
 
     @model_validator(mode="after")
     def validate_retry_bounds(self) -> "Settings":

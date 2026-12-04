@@ -4,12 +4,14 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from voiceguard.config import Settings
 from voiceguard.db.models import CallEvent, CallSession
 from voiceguard.db.session import build_engine, build_session_factory
 from voiceguard.domain import Actor, Decision, EventType, ProcessingStatus
 from voiceguard.policy import compute_canonical_sha256
+from voiceguard.services.auditing import next_expected_sequence
 from voiceguard.worker.claimer import QueueClaimer, StaleClaimError
 
 
@@ -220,5 +222,63 @@ def test_claim_next_automatically_claims_legacy_failed_row_with_null_failure_kin
 
         # PERMANENT row remains excluded from automatic claiming
         assert claimer.claim_next("worker-legacy") is None
+    finally:
+        engine.dispose()
+
+
+def test_sqlite_partial_unique_index_blocks_two_processing_events_per_call(db_url: str) -> None:
+    """Partial unique index uq_call_events_one_processing_per_session is enforced on SQLite."""
+    engine = build_engine(Settings(env="test", database_url=db_url))
+    session_factory = build_session_factory(engine)
+    try:
+        _seed_call_event(
+            session_factory,
+            external_call_id="call-one-proc",
+            sequence_number=0,
+            status=ProcessingStatus.PROCESSING,
+        )
+        with pytest.raises(IntegrityError):
+            _seed_call_event(
+                session_factory,
+                external_call_id="call-one-proc",
+                sequence_number=1,
+                status=ProcessingStatus.PROCESSING,
+            )
+    finally:
+        engine.dispose()
+
+
+def test_contiguous_prefix_blocks_later_events_when_seq_zero_pending(db_url: str) -> None:
+    """Non-contiguous legacy state (seq 0 PENDING, seq 1 EVALUATED) must claim seq 0, not 2."""
+    engine = build_engine(Settings(env="test", database_url=db_url))
+    session_factory = build_session_factory(engine)
+    try:
+        call_session, ev0 = _seed_call_event(
+            session_factory,
+            external_call_id="call-legacy-prefix",
+            sequence_number=0,
+            status=ProcessingStatus.PENDING,
+        )
+        _seed_call_event(
+            session_factory,
+            external_call_id="call-legacy-prefix",
+            sequence_number=1,
+            status=ProcessingStatus.EVALUATED,
+        )
+        _seed_call_event(
+            session_factory,
+            external_call_id="call-legacy-prefix",
+            sequence_number=2,
+            status=ProcessingStatus.PENDING,
+        )
+
+        with session_factory() as session:
+            assert next_expected_sequence(session, call_session.id) == 0
+
+        claimer = QueueClaimer(session_factory, lease_seconds=30)
+        claimed = claimer.claim_next("worker-prefix")
+        assert claimed is not None
+        assert claimed.event_id == ev0.id
+        assert claimed.sequence_number == 0
     finally:
         engine.dispose()

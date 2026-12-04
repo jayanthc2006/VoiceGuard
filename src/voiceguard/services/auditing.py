@@ -640,7 +640,7 @@ class AuditCoordinator:
         for session_id in sorted(events_by_session, key=str):
             stmt = select(CallSession).where(CallSession.id == session_id)
             if use_for_update:
-                stmt = stmt.with_for_update()
+                stmt = stmt.with_for_update(skip_locked=True)
             call_session = session.scalar(stmt)
             if call_session is None:
                 continue
@@ -830,18 +830,28 @@ class _SequenceGap:
 
 
 def next_expected_sequence(session: Session, call_session_id: object) -> int:
-    """Return the next sequence number the call must evaluate (max EVALUATED + 1, else 0).
+    """Return the first zero-based sequence number not yet EVALUATED (contiguous prefix).
 
-    Single source of truth for the contiguous-drain cursor. Used by both the ingestion
-    entry point and the drain loop; keep them on this helper so they cannot diverge.
+    Walks `EVALUATED` sequence numbers from 0 so an event at sequence `k` is eligible
+    only when all sequence positions `0..k-1` exist and are `EVALUATED`. Matches
+    `_find_missing_gap()` and prevents skipping an unevaluated prefix even on legacy
+    non-contiguous rows.
     """
-    max_evaluated = session.scalar(
-        select(func.max(CallEvent.sequence_number)).where(
+    evaluated_seqs = session.scalars(
+        select(CallEvent.sequence_number)
+        .where(
             CallEvent.call_session_id == call_session_id,
             CallEvent.processing_status == ProcessingStatus.EVALUATED.value,
         )
-    )
-    return 0 if max_evaluated is None else max_evaluated + 1
+        .order_by(CallEvent.sequence_number.asc())
+    ).all()
+    expected = 0
+    for seq in evaluated_seqs:
+        if seq == expected:
+            expected += 1
+        elif seq > expected:
+            break
+    return expected
 
 
 def _find_missing_gap(session: Session, call_session_id: object) -> _SequenceGap:

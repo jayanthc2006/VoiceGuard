@@ -24,7 +24,12 @@ def build_worker(
 ) -> tuple[AuditWorker, Engine]:
     """Construct an AuditWorker and its dedicated SQLAlchemy Engine."""
     cfg = settings or get_settings()
-    worker_cfg = cfg.model_copy(update={"db_pool_size": cfg.worker_db_pool_size})
+    worker_cfg = cfg.model_copy(
+        update={
+            "db_pool_size": cfg.worker_db_pool_size,
+            "db_max_overflow": cfg.worker_db_max_overflow,
+        }
+    )
     engine = build_engine(worker_cfg)
     session_factory = build_session_factory(engine)
     metrics = MetricsCollector()

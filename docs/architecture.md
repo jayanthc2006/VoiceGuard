@@ -220,11 +220,15 @@ In M2.1 `async` audit mode (`VOICEGUARD_AUDIT_MODE=async`), `POST /api/v1/events
 
 ---
 
-## 9. Concurrency Layering (intentional)
+## 9. Concurrency Layering (M2.3 PostgreSQL Hardening)
 
-Per-call serialization uses two mechanisms that are both required:
+Per-call serialization and multi-worker parallelism use three complementary layers:
 
-1. **`_CallLockPool`** (`services/ingestion.py`) — a reference-counted in-process lock. It is the *only* serializer on SQLite and the cheapest guard on PostgreSQL.
-2. **`CallSession` `SELECT ... FOR UPDATE`** (`services/ingestion.py`, `services/auditing.py`) — a database row lock that serializes across processes/threads and dialects that support it.
+1. **`CallSession` Row Locks (`FOR UPDATE` / `FOR UPDATE SKIP LOCKED`)** (`services/ingestion.py`, `services/auditing.py`, `worker/claimer.py`) — authoritative cross-process serialization on PostgreSQL. Worker claiming (`QueueClaimer._claim_postgres_skip_locked`), stale-lease recovery (`_recover_for_session`), and manual retries (`retry_failed_events`) use `FOR UPDATE SKIP LOCKED` so multiple workers process distinct calls in parallel without convoy blocking or deadlocks.
+2. **Partial Unique Index `uq_call_events_one_processing_per_session`** (`0004_one_processing_per_call`) — storage-engine enforcement on `call_events(call_session_id) WHERE processing_status = 'PROCESSING'` (PostgreSQL and SQLite), physically preventing two active `PROCESSING` events for the same call.
+3. **`_CallLockPool`** (`services/ingestion.py`) — reference-counted in-process lock required for SQLite tests (where `FOR UPDATE` is a no-op) and lightweight in-process thread coalescing in the API process.
 
-Removing either one weakens a different guarantee: the pool cannot see other processes, and `FOR UPDATE` is a no-op on SQLite. Multi-worker queue claiming (`SKIP LOCKED`) is **M2 scope** and is not implemented.
+### Connection Pool Budget & Worker Scaling
+- API defaults: `db_pool_size=20`, `db_max_overflow=20` (up to `40` connections).
+- Worker defaults: `worker_db_pool_size=3`, `worker_db_max_overflow=2` (up to `5` connections per worker replica).
+- With PostgreSQL default `max_connections=100` (97 non-superuser), 1 API + up to 8 worker replicas (`40 + 8×5 = 80` max connections) stays safely within budget. Scaled workers wait boundedly (`worker_startup_wait_seconds=30`) for Alembic schema readiness on fresh databases.

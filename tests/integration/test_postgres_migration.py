@@ -23,7 +23,8 @@ from sqlalchemy import create_engine, inspect, text
 
 PG_URL = os.getenv("VOICEGUARD_TEST_PG_URL")
 ALLOW_ANY_DB = os.getenv("VOICEGUARD_TEST_PG_ALLOW_ANY_DB") == "1"
-HEAD_REVISION = "0003_retry_backoff_dlq"
+HEAD_REVISION = "0004_one_processing_per_call"
+PARTIAL_PROCESSING_INDEX = "uq_call_events_one_processing_per_session"
 EXPECTED_TABLES = {
     "call_sessions",
     "call_events",
@@ -127,6 +128,9 @@ def test_postgres_migration_upgrade_reaches_head_with_expected_schema(
         assert EXPECTED_WORKER_EVENT_COLUMNS <= call_event_columns
         assert EXPECTED_RETRY_EVENT_COLUMNS <= call_event_columns
 
+        call_event_indexes = {idx["name"] for idx in inspector.get_indexes("call_events")}
+        assert PARTIAL_PROCESSING_INDEX in call_event_indexes
+
         for table in EXPECTED_TABLES - {"policy_versions", "worker_heartbeats"}:
             for fk in inspector.get_foreign_keys(table):
                 assert fk["referred_table"] in EXPECTED_TABLES
@@ -180,6 +184,23 @@ def test_postgres_migration_upgrade_from_empty_database() -> None:
                 cols = {col["name"] for col in inspector.get_columns("call_events")}
                 assert EXPECTED_WORKER_EVENT_COLUMNS <= cols
                 assert EXPECTED_RETRY_EVENT_COLUMNS <= cols
+                idx_names = {idx["name"] for idx in inspector.get_indexes("call_events")}
+                assert PARTIAL_PROCESSING_INDEX in idx_names
+            finally:
+                engine.dispose()
+
+            # Verify 0004 downgrade cleanly removes the partial unique index
+            command.downgrade(cfg, "0003_retry_backoff_dlq")
+            engine = create_engine(temp_url)
+            try:
+                with engine.connect() as conn:
+                    assert (
+                        MigrationContext.configure(conn).get_current_revision()
+                        == "0003_retry_backoff_dlq"
+                    )
+                inspector = inspect(engine)
+                idx_names = {idx["name"] for idx in inspector.get_indexes("call_events")}
+                assert PARTIAL_PROCESSING_INDEX not in idx_names
             finally:
                 engine.dispose()
 
