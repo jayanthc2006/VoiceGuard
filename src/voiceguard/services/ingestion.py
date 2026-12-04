@@ -349,25 +349,43 @@ class EventIngestionService:
         )
 
     def get_call_audit(self, session: Session, external_call_id: str) -> CallAuditResponse | None:
-        """Return complete ordered audit trail for a call session."""
-        call_session = session.scalar(
-            select(CallSession).where(CallSession.external_call_id == external_call_id)
+        """Return a single-snapshot ordered audit trail for a call session.
+
+        Retrieves `CallSession`, `CallEvent`, and `(AuditFinding, PolicyVersion.version)`
+        in one `LEFT OUTER JOIN` statement so concurrent worker commits (e.g. `call_ended`
+        updating both `CallEvent.processing_status` and `CallSession.status`) can never
+        produce a torn cross-statement view under PostgreSQL `READ COMMITTED` or SQLite.
+        """
+        rows = (
+            session.execute(
+                select(CallSession, CallEvent, AuditFinding, PolicyVersion.version)
+                .outerjoin(CallEvent, CallEvent.call_session_id == CallSession.id)
+                .outerjoin(AuditFinding, AuditFinding.call_event_id == CallEvent.id)
+                .outerjoin(PolicyVersion, AuditFinding.policy_version_id == PolicyVersion.id)
+                .where(CallSession.external_call_id == external_call_id)
+                .order_by(CallEvent.sequence_number.asc(), AuditFinding.created_at.asc())
+                .execution_options(populate_existing=True)
+            )
+            .all()
         )
-        if call_session is None:
+        if not rows:
             return None
 
-        events = session.scalars(
-            select(CallEvent)
-            .where(CallEvent.call_session_id == call_session.id)
-            .order_by(CallEvent.sequence_number.asc())
-        ).all()
+        call_session = rows[0][0]
+        seen_event_ids = set()
+        events: list[CallEvent] = []
+        seen_finding_ids = set()
+        finding_rows: list[tuple[AuditFinding, str | None]] = []
 
-        finding_rows = session.execute(
-            select(AuditFinding, PolicyVersion.version)
-            .join(PolicyVersion, AuditFinding.policy_version_id == PolicyVersion.id)
-            .where(AuditFinding.call_session_id == call_session.id)
-            .order_by(AuditFinding.created_at.asc())
-        ).all()
+        for _cs, ev, finding, policy_ver in rows:
+            if ev is not None and ev.id not in seen_event_ids:
+                seen_event_ids.add(ev.id)
+                events.append(ev)
+            if finding is not None and finding.id not in seen_finding_ids:
+                seen_finding_ids.add(finding.id)
+                finding_rows.append((finding, policy_ver))
+
+        finding_rows.sort(key=lambda item: (item[0].created_at, item[0].id))
 
         return CallAuditResponse(
             call_session_id=call_session.id,
