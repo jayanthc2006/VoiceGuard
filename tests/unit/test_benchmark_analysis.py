@@ -554,3 +554,113 @@ def test_inv1_catches_processing_event_with_duplicate_succeeded_runs() -> None:
         session.commit()
         res_two = verify_run_invariants(session, "bm-proc-test", audit_mode="async")
         assert res_two["checks"]["inv_1_successful_evaluation_ledger"]["passed"] is False
+
+
+def test_pg_interval_deltas_across_failed_samples_windows_and_resets() -> None:
+    """Verify pg_ok=False gaps keep prior baseline, set delta_window_ms, and catch resets."""
+    samples = [
+        # 0: Leading failed sample before any baseline -> no fabricated counters, null deltas
+        {
+            "timestamp_utc": "2026-12-04T10:00:00.000Z",
+            "actual_interval_ms": None,
+            "pg_ok": False,
+            "sample_error": "initial timeout",
+        },
+        # 1: First successful sample -> baseline (null deltas, null delta_window_ms)
+        {
+            "timestamp_utc": "2026-12-04T10:00:02.000Z",
+            "actual_interval_ms": 2000.0,
+            "pg_ok": True,
+            "xact_commit": 1000,
+            "xact_rollback": 10,
+            "blks_hit": 9000,
+            "blks_read": 100,
+            "deadlocks": 0,
+            "temp_bytes": 0,
+        },
+        # 2: Failed sample -> retains error, no fabricated counters, does NOT overwrite baseline
+        {
+            "timestamp_utc": "2026-12-04T10:00:04.050Z",
+            "actual_interval_ms": 2050.0,
+            "pg_ok": False,
+            "sample_error": "transient drop 1",
+        },
+        # 3: Second consecutive failed sample -> still preserves baseline from index 1
+        {
+            "timestamp_utc": "2026-12-04T10:00:06.150Z",
+            "actual_interval_ms": 2100.0,
+            "pg_ok": False,
+            "sample_error": "transient drop 2",
+        },
+        # 4: Recovered successful sample -> deltas vs index 1, delta_window_ms = 2050+2100+2000
+        {
+            "timestamp_utc": "2026-12-04T10:00:08.150Z",
+            "actual_interval_ms": 2000.0,
+            "pg_ok": True,
+            "xact_commit": 1180,
+            "xact_rollback": 13,
+            "blks_hit": 9900,
+            "blks_read": 200,
+            "deadlocks": 0,
+            "temp_bytes": 4096,
+        },
+        # 5: Failed sample before a counter reset
+        {
+            "timestamp_utc": "2026-12-04T10:00:10.150Z",
+            "actual_interval_ms": 2000.0,
+            "pg_ok": False,
+            "sample_error": "restart",
+        },
+        # 6: Counter reset across successful snapshots (vs index 4)
+        {
+            "timestamp_utc": "2026-12-04T10:00:12.150Z",
+            "actual_interval_ms": 2000.0,
+            "pg_ok": True,
+            "xact_commit": 20,
+            "xact_rollback": 0,
+            "blks_hit": 500,
+            "blks_read": 5,
+            "deadlocks": 0,
+            "temp_bytes": 0,
+        },
+    ]
+
+    out = compute_pg_interval_deltas(samples)
+
+    # Leading error: no fabricated counters
+    assert out[0]["pg_ok"] is False
+    assert out[0]["sample_error"] == "initial timeout"
+    assert "xact_commit" not in out[0]
+    assert out[0]["delta_xact_commit"] is None
+    assert out[0]["delta_window_ms"] is None
+
+    # First successful sample: baseline only
+    assert out[1]["delta_xact_commit"] is None
+    assert out[1]["delta_window_ms"] is None
+    assert out[1]["interval_cache_hit_ratio"] is None
+
+    # Consecutive failed samples: error preserved, no fabricated counters
+    for idx in (2, 3):
+        assert out[idx]["pg_ok"] is False
+        assert "xact_commit" not in out[idx]
+        assert out[idx]["delta_xact_commit"] is None
+        assert out[idx]["delta_window_ms"] is None
+
+    # Recovered sample after 2 consecutive failures:
+    # Accumulated deltas vs index 1: xact_commit +180, blks_hit +900, blks_read +100 -> ratio 0.9
+    assert out[4]["actual_interval_ms"] == 2000.0
+    assert out[4]["delta_window_ms"] == 6150.0
+    assert out[4]["delta_xact_commit"] == 180
+    assert out[4]["delta_xact_rollback"] == 3
+    assert out[4]["delta_blks_hit"] == 900
+    assert out[4]["delta_blks_read"] == 100
+    assert out[4]["delta_temp_bytes"] == 4096
+    assert out[4]["interval_cache_hit_ratio"] == 0.9
+    assert out[4]["counter_reset_detected"] is False
+
+    # Counter reset across successful snapshots (index 6 vs index 4, spanning index 5 failure)
+    assert out[6]["counter_reset_detected"] is True
+    assert out[6]["delta_xact_commit"] is None
+    assert out[6]["delta_blks_hit"] is None
+    assert out[6]["interval_cache_hit_ratio"] is None
+    assert out[6]["delta_window_ms"] == 4000.0

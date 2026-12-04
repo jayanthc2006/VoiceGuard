@@ -143,6 +143,8 @@ $script:psqlProc = $null
 $script:pgContainerId = $null
 $script:pgConfigCaptured = $false
 $script:totalTicks = 0
+$script:pgOkCount = 0
+$script:dockerOkCount = 0
 $script:pgErrorCount = 0
 $script:dockerErrorCount = 0
 $script:delayedSampleCount = 0
@@ -185,7 +187,7 @@ function Invoke-PersistentPsqlJson {
     while ($true) {
         $line = $script:psqlProc.StandardOutput.ReadLine()
         if ($null -eq $line) {
-            $errText = $script:psqlProc.StandardError.ReadToEnd()
+            $errText = $script:psqlProc.StandardError.ReadToEnd().Trim()
             throw "Persistent psql session terminated unexpectedly: $errText"
         }
         if ($line -eq $sentinel) {
@@ -391,6 +393,7 @@ function Invoke-TelemetryTick {
 
         $script:prevPg = $pgRecord
         Write-Utf8LfLine -Path $pgJsonlPath -Line ($pgRecord | ConvertTo-Json -Compress)
+        $script:pgOkCount += 1
     } catch {
         $pgSw.Stop()
         $errMsg = $_.Exception.Message
@@ -452,6 +455,7 @@ function Invoke-TelemetryTick {
                 ""
             )
         }
+        $script:dockerOkCount += 1
     } catch {
         $dockerSw.Stop()
         $errMsg = $_.Exception.Message
@@ -500,6 +504,8 @@ try {
         completed_at_utc    = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
         interval_seconds    = $IntervalSeconds
         total_ticks         = $script:totalTicks
+        pg_ok_samples       = $script:pgOkCount
+        docker_ok_samples   = $script:dockerOkCount
         delayed_samples     = $script:delayedSampleCount
         pg_errors           = $script:pgErrorCount
         docker_errors       = $script:dockerErrorCount
@@ -511,6 +517,7 @@ try {
     [System.IO.File]::WriteAllText($summaryPath, "$summaryJson`n", $utf8NoBom)
     Write-Output (
         "Telemetry collector finished: ticks=$($script:totalTicks), " +
+        "pg_ok=$($script:pgOkCount), docker_ok=$($script:dockerOkCount), " +
         "delayed=$($script:delayedSampleCount), pg_errors=$($script:pgErrorCount), " +
         "docker_errors=$($script:dockerErrorCount)"
     )

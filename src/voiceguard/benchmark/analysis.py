@@ -3,6 +3,7 @@
 import csv
 import json
 import statistics
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -169,28 +170,63 @@ def aggregate_benchmark_summaries(
     }
 
 
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
 def compute_pg_interval_deltas(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Compute interval deltas for cumulative `pg_stat_database` counters.
 
-    Handles PostgreSQL counter resets honestly: if any cumulative counter decreases
-    relative to the previous sample (`current < prev`), sets `counter_reset_detected=True`
-    and records `None` for that delta instead of producing a bogus negative value.
+    - Samples with `pg_ok=False` preserve their error fields without fabricating counter
+      values and do NOT overwrite the last successful baseline snapshot.
+    - The next successful sample computes cumulative deltas against the previous successful
+      snapshot and records the elapsed comparison span in `delta_window_ms` (keeping
+      `actual_interval_ms` distinct).
+    - Handles PostgreSQL counter resets honestly: if any cumulative counter decreases
+      relative to the previous successful snapshot (`current < prev`), sets
+      `counter_reset_detected=True` and records `None` for that delta.
     """
     enriched: list[dict[str, Any]] = []
-    prev: dict[str, Any] | None = None
+    prev_ok: dict[str, Any] | None = None
+    accumulated_ms: float = 0.0
+    interval_chain_complete = True
 
     for sample in samples:
         row = dict(sample)
-        reset_detected = False
-        if prev is None:
+        is_ok = sample.get("pg_ok", True) is not False
+
+        if prev_ok is not None:
+            step_ms = sample.get("actual_interval_ms")
+            if step_ms is not None:
+                accumulated_ms += float(step_ms)
+            else:
+                interval_chain_complete = False
+
+        if not is_ok:
             for field in CUMULATIVE_PG_STAT_FIELDS:
                 row[f"delta_{field}"] = None
             row["interval_cache_hit_ratio"] = None
             row["counter_reset_detected"] = False
+            row["delta_window_ms"] = None
+            enriched.append(row)
+            continue
+
+        reset_detected = False
+        if prev_ok is None:
+            for field in CUMULATIVE_PG_STAT_FIELDS:
+                row[f"delta_{field}"] = None
+            row["interval_cache_hit_ratio"] = None
+            row["counter_reset_detected"] = False
+            row["delta_window_ms"] = None
         else:
             for field in CUMULATIVE_PG_STAT_FIELDS:
                 cur_val = sample.get(field)
-                prev_val = prev.get(field)
+                prev_val = prev_ok.get(field)
                 if cur_val is None or prev_val is None:
                     row[f"delta_{field}"] = None
                 elif int(cur_val) < int(prev_val):
@@ -207,8 +243,20 @@ def compute_pg_interval_deltas(samples: list[dict[str, Any]]) -> list[dict[str, 
                 row["interval_cache_hit_ratio"] = None
             row["counter_reset_detected"] = reset_detected
 
+            if interval_chain_complete and accumulated_ms > 0.0:
+                row["delta_window_ms"] = round(accumulated_ms, 3)
+            else:
+                cur_ts = _parse_iso_utc(sample.get("timestamp_utc"))
+                prev_ts = _parse_iso_utc(prev_ok.get("timestamp_utc"))
+                if cur_ts is not None and prev_ts is not None:
+                    row["delta_window_ms"] = round((cur_ts - prev_ts).total_seconds() * 1000.0, 3)
+                else:
+                    row["delta_window_ms"] = None
+
         enriched.append(row)
-        prev = sample
+        prev_ok = sample
+        accumulated_ms = 0.0
+        interval_chain_complete = True
     return enriched
 
 
