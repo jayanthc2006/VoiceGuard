@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.exc import SQLAlchemyError
 
 from voiceguard.api.routes import (
@@ -89,6 +90,14 @@ def create_app(
         description="Continuous AI Voice Agent Safety & Invariant Verification Framework",
         lifespan=lifespan,
     )
+    if cfg.cors_allowed_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cfg.cors_allowed_origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["Content-Type", "Accept"],
+        )
     app.state.settings = cfg
     app.state.engine = engine
     app.state.session_factory = session_factory

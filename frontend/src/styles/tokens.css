@@ -1,0 +1,64 @@
+/* VoiceGuard Enterprise Design Tokens */
+
+:root {
+  /* Typography */
+  --vg-font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --vg-font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace,
+    SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Surface & Neutrals */
+  --vg-bg-canvas: #f8fafc;
+  --vg-bg-surface: #ffffff;
+  --vg-bg-subtle: #f1f5f9;
+  --vg-bg-sidebar: #0b1120;
+  --vg-bg-sidebar-hover: #172033;
+  --vg-bg-sidebar-active: #1e293b;
+
+  /* Borders */
+  --vg-border-subtle: #e2e8f0;
+  --vg-border-strong: #cbd5e1;
+  --vg-border-sidebar: #1e293b;
+
+  /* Text */
+  --vg-text-primary: #0f172a;
+  --vg-text-secondary: #475569;
+  --vg-text-muted: #64748b;
+  --vg-text-sidebar: #cbd5e1;
+  --vg-text-sidebar-muted: #94a3b8;
+  --vg-text-inverse: #ffffff;
+
+  /* Brand & Accent */
+  --vg-accent: #0f4c81;
+  --vg-accent-hover: #0c3d69;
+  --vg-accent-soft: #e0f2fe;
+  --vg-accent-text: #0369a1;
+
+  /* Semantic Status & Policy Decision Tokens */
+  --vg-success-bg: #ecfdf5;
+  --vg-success-border: #a7f3d0;
+  --vg-success-text: #047857;
+
+  --vg-warning-bg: #fffbeb;
+  --vg-warning-border: #fde68a;
+  --vg-warning-text: #b45309;
+
+  --vg-danger-bg: #fef2f2;
+  --vg-danger-border: #fecaca;
+  --vg-danger-text: #b91c1c;
+
+  --vg-neutral-bg: #f1f5f9;
+  --vg-neutral-border: #cbd5e1;
+  --vg-neutral-text: #334155;
+
+  /* Layout & Spacing */
+  --vg-sidebar-width: 248px;
+  --vg-header-height: 60px;
+  --vg-radius-sm: 6px;
+  --vg-radius-md: 8px;
+  --vg-radius-lg: 10px;
+
+  /* Elevation */
+  --vg-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --vg-shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08);
+}

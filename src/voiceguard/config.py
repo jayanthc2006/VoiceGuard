@@ -50,6 +50,12 @@ class Settings(BaseSettings):
     worker_startup_wait_seconds: int = Field(default=30, ge=0, le=300)
     worker_db_pool_size: int = Field(default=3, ge=1, le=100)
     worker_db_max_overflow: int = Field(default=2, ge=0, le=100)
+    cors_allowed_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ]
+    )
 
     @model_validator(mode="after")
     def validate_retry_bounds(self) -> "Settings":
