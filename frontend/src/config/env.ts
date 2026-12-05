@@ -1,6 +1,27 @@
 /** Centralized, validated frontend runtime configuration. */
 
-export type AppEnvironment = "development" | "staging" | "production" | "test";
+export type AppEnvironment =
+  | "development"
+  | "demo"
+  | "staging"
+  | "production"
+  | "test";
+
+export function formatEnvironmentBadge(appEnv: AppEnvironment): string {
+  switch (appEnv) {
+    case "demo":
+      return "EVALUATOR DEMO";
+    case "staging":
+      return "STAGING";
+    case "production":
+      return "PRODUCTION";
+    case "test":
+      return "TEST";
+    case "development":
+    default:
+      return "DEVELOPMENT";
+  }
+}
 
 export interface FrontendConfig {
   /** Normalized API base URL without trailing slash. Empty string means same-origin. */
@@ -30,6 +51,7 @@ function normalizeAppEnv(raw: string | undefined): AppEnvironment {
   const value = (raw ?? "development").trim().toLowerCase();
   if (
     value === "development" ||
+    value === "demo" ||
     value === "staging" ||
     value === "production" ||
     value === "test"

@@ -1,5 +1,9 @@
 import type { BadgeTone } from "./StatusBadge";
-import { formatCount, formatSharePercent } from "../../utils/format";
+import {
+  formatCount,
+  formatFixedSharePercent,
+  formatSharePercent,
+} from "../../utils/format";
 
 export interface DistributionSegment {
   readonly label: string;
@@ -13,6 +17,7 @@ export interface DistributionBarListProps {
   emptyLabel?: string;
   unitSingular?: string;
   unitPlural?: string;
+  fixedPercentDecimals?: number;
 }
 
 export function DistributionBarList({
@@ -21,6 +26,7 @@ export function DistributionBarList({
   emptyLabel = "No recorded items yet.",
   unitSingular,
   unitPlural,
+  fixedPercentDecimals,
 }: DistributionBarListProps) {
   if (total <= 0) {
     return <p className="vg-inline-note">{emptyLabel}</p>;
@@ -30,7 +36,10 @@ export function DistributionBarList({
     <div className="vg-bar-list">
       {segments.map((seg) => {
         const pct = total > 0 ? Math.min(100, (seg.count / total) * 100) : 0;
-        const pctText = formatSharePercent(seg.count, total);
+        const pctText =
+          fixedPercentDecimals !== undefined
+            ? formatFixedSharePercent(seg.count, total, fixedPercentDecimals)
+            : formatSharePercent(seg.count, total);
         const unitLabel =
           unitSingular && unitPlural
             ? ` ${seg.count === 1 ? unitSingular : unitPlural}`

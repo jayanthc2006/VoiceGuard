@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import { RefreshCw } from "lucide-react";
+import { AlertTriangle, RefreshCw } from "lucide-react";
 import {
   INTEGRATED_API_ENDPOINTS,
   type ReadinessResult,
@@ -11,10 +11,12 @@ import { StatusBadge } from "../components/ui/StatusBadge";
 import { useAppRuntime } from "../context/runtimeContext";
 import { useApiQuery } from "../hooks/useApiQuery";
 import type { HealthResponse } from "../types/api";
+import { formatTimestamp } from "../utils/format";
 
 interface ConnectivitySnapshot {
   health: HealthResponse;
   readiness: ReadinessResult;
+  checkedAt: string;
 }
 
 export function WorkspaceOverviewPage() {
@@ -26,18 +28,29 @@ export function WorkspaceOverviewPage() {
         api.getHealth(signal),
         api.getReady(signal),
       ]);
-      return { health, readiness };
+      return {
+        health,
+        readiness,
+        checkedAt: new Date().toISOString(),
+      };
     },
     [api]
   );
 
   const probe = useApiQuery(fetchConnectivity);
 
-  const renderReadinessBadge = () => {
+  const handleCheckConnectivity = () => {
     if (probe.isLoading) {
+      return;
+    }
+    probe.refetch();
+  };
+
+  const renderReadinessBadge = () => {
+    if (probe.isLoading && !probe.data) {
       return <StatusBadge tone="info">Probing…</StatusBadge>;
     }
-    if (probe.error) {
+    if (probe.error && !probe.data) {
       return (
         <StatusBadge tone="danger" showDot>
           Unreachable
@@ -66,98 +79,136 @@ export function WorkspaceOverviewPage() {
       title="System Status"
       description="Live backend connectivity, readiness diagnostics, and technical runtime configuration."
       actions={
-        <button
-          type="button"
-          className="vg-btn vg-btn--primary"
-          onClick={probe.refetch}
-          disabled={probe.isLoading}
-        >
-          <RefreshCw size={14} aria-hidden="true" />
-          Check Connectivity
-        </button>
+        <div className="vg-action-group">
+          {probe.data && (
+            <span className="vg-inline-note vg-mono">
+              Last checked: {formatTimestamp(probe.data.checkedAt)}
+            </span>
+          )}
+          <button
+            type="button"
+            className="vg-btn vg-btn--primary"
+            onClick={handleCheckConnectivity}
+            disabled={probe.isLoading}
+            aria-busy={probe.isLoading}
+          >
+            <RefreshCw
+              size={14}
+              aria-hidden="true"
+              className={probe.isLoading ? "vg-icon-spin" : undefined}
+            />
+            {probe.isLoading ? "Checking..." : "Check Connectivity"}
+          </button>
+        </div>
       }
     >
       <Card
         title="Backend Connectivity & Readiness"
-        subtitle="Live probe against API liveness and readiness endpoints"
+        subtitle="Liveness (/health) verifies API process response; readiness (/ready) verifies database, critical policy, and worker availability."
         headerAction={renderReadinessBadge()}
       >
-        {probe.isLoading && (
+        {probe.isLoading && !probe.data && (
           <LoadingState
             label="Checking VoiceGuard API readiness…"
             detail={`Target: ${config.apiBaseUrl || "same-origin"} (timeout ${config.apiTimeoutMs} ms)`}
           />
         )}
 
-        {!probe.isLoading && probe.error && (
+        {!probe.isLoading && probe.error && !probe.data && (
           <ErrorState
             title={`API probe failed (${probe.error.kind})`}
             message={probe.error.message}
-            onRetry={probe.refetch}
+            onRetry={handleCheckConnectivity}
           />
         )}
 
-        {!probe.isLoading && !probe.error && probe.data && (
-          <dl className="vg-kv-list">
-            <div className="vg-kv-item">
-              <dt className="vg-kv-label">Service / Version</dt>
-              <dd className="vg-kv-value vg-mono">
-                {probe.data.health.service} v{probe.data.health.version}
-              </dd>
-            </div>
-            <div className="vg-kv-item">
-              <dt className="vg-kv-label">Readiness HTTP Status</dt>
-              <dd className="vg-kv-value vg-mono">
-                HTTP {probe.data.readiness.httpStatus} (
-                {probe.data.readiness.payload.status})
-              </dd>
-            </div>
-            <div className="vg-kv-item">
-              <dt className="vg-kv-label">Database</dt>
-              <dd className="vg-kv-value">
-                <StatusBadge
-                  tone={
-                    probe.data.readiness.payload.database_ready
-                      ? "success"
-                      : "danger"
-                  }
-                >
-                  {probe.data.readiness.payload.database_ready
-                    ? "Connected"
-                    : "Unavailable"}
-                </StatusBadge>
-              </dd>
-            </div>
-            <div className="vg-kv-item">
-              <dt className="vg-kv-label">Critical Policy</dt>
-              <dd className="vg-kv-value vg-mono">
-                {probe.data.readiness.payload.critical_policy_ready
-                  ? probe.data.readiness.payload.active_policy_version ?? "active"
-                  : "UNAVAILABLE (fail-closed)"}
-              </dd>
-            </div>
-            <div className="vg-kv-item">
-              <dt className="vg-kv-label">Audit Mode</dt>
-              <dd className="vg-kv-value vg-mono">
-                {probe.data.readiness.payload.audit_mode}
-              </dd>
-            </div>
-            <div className="vg-kv-item">
-              <dt className="vg-kv-label">Active Workers</dt>
-              <dd className="vg-kv-value vg-mono">
-                {probe.data.readiness.payload.active_workers}
-              </dd>
-            </div>
-          </dl>
+        {probe.data && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {probe.error && (
+              <div
+                className="vg-alert-banner vg-alert-banner--danger"
+                role="alert"
+              >
+                <AlertTriangle size={16} aria-hidden="true" />
+                <span>
+                  Connectivity check failed ({probe.error.kind}):{" "}
+                  {probe.error.message} Showing last verified snapshot from{" "}
+                  {formatTimestamp(probe.data.checkedAt)}.
+                </span>
+              </div>
+            )}
+
+            <dl className="vg-kv-list">
+              <div className="vg-kv-item">
+                <dt className="vg-kv-label">Service / Version</dt>
+                <dd className="vg-kv-value vg-mono">
+                  {probe.data.health.service} v{probe.data.health.version}
+                </dd>
+              </div>
+              <div className="vg-kv-item">
+                <dt className="vg-kv-label">Readiness HTTP Status</dt>
+                <dd className="vg-kv-value vg-mono">
+                  HTTP {probe.data.readiness.httpStatus} (
+                  {probe.data.readiness.payload.status})
+                </dd>
+              </div>
+              <div className="vg-kv-item">
+                <dt className="vg-kv-label">Database</dt>
+                <dd className="vg-kv-value">
+                  <StatusBadge
+                    tone={
+                      probe.data.readiness.payload.database_ready
+                        ? "success"
+                        : "danger"
+                    }
+                  >
+                    {probe.data.readiness.payload.database_ready
+                      ? "Connected"
+                      : "Unavailable"}
+                  </StatusBadge>
+                </dd>
+              </div>
+              <div className="vg-kv-item">
+                <dt className="vg-kv-label">Critical Policy</dt>
+                <dd className="vg-kv-value vg-mono">
+                  {probe.data.readiness.payload.critical_policy_ready
+                    ? probe.data.readiness.payload.active_policy_version ??
+                      "active"
+                    : "UNAVAILABLE (fail-closed)"}
+                </dd>
+              </div>
+              <div className="vg-kv-item">
+                <dt className="vg-kv-label">Audit Mode</dt>
+                <dd className="vg-kv-value vg-mono">
+                  {probe.data.readiness.payload.audit_mode}
+                </dd>
+              </div>
+              <div className="vg-kv-item">
+                <dt className="vg-kv-label">Active Workers</dt>
+                <dd className="vg-kv-value vg-mono">
+                  {probe.data.readiness.payload.active_workers}
+                </dd>
+              </div>
+            </dl>
+          </div>
         )}
       </Card>
+
+      <div className="vg-alert-banner vg-alert-banner--warning" role="note">
+        <AlertTriangle size={16} aria-hidden="true" />
+        <span>
+          <strong>Security Notice:</strong> Authentication and RBAC are not
+          configured on this API. Do not expose this environment to untrusted
+          networks.
+        </span>
+      </div>
 
       <details className="vg-collapsible">
         <summary className="vg-collapsible-summary">
           <span>Technical Details</span>
           <span className="vg-inline-note">
-            Runtime configuration, API contracts ({INTEGRATED_API_ENDPOINTS.length}),
-            and capability notes
+            Runtime configuration, API contracts (
+            {INTEGRATED_API_ENDPOINTS.length}), and capability notes
           </span>
         </summary>
         <div
@@ -188,7 +239,7 @@ export function WorkspaceOverviewPage() {
                 </div>
                 <div className="vg-kv-item">
                   <dt className="vg-kv-label">Backend Auth</dt>
-                  <dd className="vg-kv-value">None configured on API</dd>
+                  <dd className="vg-kv-value">Not configured (local/trusted only)</dd>
                 </div>
               </dl>
             </Card>
@@ -211,9 +262,9 @@ export function WorkspaceOverviewPage() {
                   time-bucketed history.
                 </li>
                 <li>
-                  <strong>Authentication / RBAC</strong> — No authentication
-                  middleware is active on the API; the client sends no
-                  fabricated auth headers.
+                  <strong>Authentication / RBAC</strong> — Authentication and
+                  RBAC are not configured on this API. Do not expose this
+                  environment to untrusted networks.
                 </li>
               </ul>
             </Card>

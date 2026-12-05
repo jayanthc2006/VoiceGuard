@@ -113,7 +113,7 @@ services:
       dockerfile: Dockerfile
       args:
         VITE_API_BASE_URL: http://127.0.0.1:${EVAL_API_PORT:-8001}
-        VITE_APP_ENV: evaluator
+        VITE_APP_ENV: demo
         VITE_API_TIMEOUT_MS: "10000"
     container_name: ${EVAL_STACK_NAME:-voiceguard-eval}-frontend
     ports:

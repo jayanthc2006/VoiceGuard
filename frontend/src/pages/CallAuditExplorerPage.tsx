@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { ChevronLeft, ChevronRight, RefreshCw, Search } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Copy, RefreshCw, Search } from "lucide-react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Card } from "../components/ui/Card";
 import { DecisionBadge } from "../components/ui/DomainBadges";
@@ -43,6 +43,19 @@ export function CallAuditExplorerPage() {
   const decision = parseDecision(searchParams.get("decision"));
 
   const [searchInput, setSearchInput] = useState(search);
+  const [copiedCallId, setCopiedCallId] = useState<string | null>(null);
+
+  const handleCopyCallId = async (callId: string) => {
+    try {
+      await navigator.clipboard.writeText(callId);
+      setCopiedCallId(callId);
+      window.setTimeout(() => {
+        setCopiedCallId((prev) => (prev === callId ? null : prev));
+      }, 1800);
+    } catch {
+      // Clipboard API may be unavailable in restricted contexts; ignore silently.
+    }
+  };
 
   useEffect(() => {
     setSearchInput(search);
@@ -234,12 +247,13 @@ export function CallAuditExplorerPage() {
                     <th>Highest Decision</th>
                     <th>Events</th>
                     <th>Findings</th>
-                    <th>Latest Activity</th>
+                    <th>Last Updated</th>
                   </tr>
                 </thead>
                 <tbody>
                   {query.data.items.map((call) => {
                     const detailUrl = `/audit/${encodeURIComponent(call.external_call_id)}`;
+                    const isCopied = copiedCallId === call.external_call_id;
                     return (
                       <tr
                         key={call.call_session_id}
@@ -257,12 +271,31 @@ export function CallAuditExplorerPage() {
                           className="vg-mono"
                           style={{ color: "var(--vg-accent-text)", fontWeight: 600 }}
                         >
-                          <span
-                            className="vg-id-truncate"
-                            title={call.external_call_id}
-                          >
-                            {call.external_call_id}
-                          </span>
+                          <div className="vg-id-cell">
+                            <span
+                              className="vg-id-truncate"
+                              title={call.external_call_id}
+                            >
+                              {call.external_call_id}
+                            </span>
+                            <button
+                              type="button"
+                              className="vg-copy-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleCopyCallId(call.external_call_id);
+                              }}
+                              onKeyDown={(e) => e.stopPropagation()}
+                              aria-label={`Copy call ID ${call.external_call_id}`}
+                              title={isCopied ? "Copied" : `Copy ${call.external_call_id}`}
+                            >
+                              {isCopied ? (
+                                <Check size={11} aria-hidden="true" />
+                              ) : (
+                                <Copy size={11} aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
                         </td>
                         <td className="vg-mono">
                           <span className="vg-id-truncate" title={call.agent_id}>
@@ -282,7 +315,7 @@ export function CallAuditExplorerPage() {
                         <td className="vg-mono">{call.event_count}</td>
                         <td className="vg-mono">{call.finding_count}</td>
                         <td className="vg-mono">
-                          {formatTimestamp(call.latest_event_at ?? call.updated_at)}
+                          {formatTimestamp(call.updated_at)}
                         </td>
                       </tr>
                     );

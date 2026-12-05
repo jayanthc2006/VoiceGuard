@@ -8,6 +8,7 @@ import {
   ErrorState,
   LoadingState,
 } from "../components/ui/FeedbackStates";
+import { InfoTooltip } from "../components/ui/InfoTooltip";
 import { PageContainer } from "../components/ui/PageContainer";
 import { StatusBadge, type BadgeTone } from "../components/ui/StatusBadge";
 import { useAppRuntime } from "../context/runtimeContext";
@@ -78,9 +79,12 @@ function buildDegradationMessage(data: MonitoringSnapshot): string {
   if (data.workers.stale_workers > 0 && data.workers.active_workers > 0) {
     const staleCount = data.workers.stale_workers;
     const activeCount = data.workers.active_workers;
-    const staleWord = staleCount === 1 ? "record" : "records";
+    const stalePhrase =
+      staleCount === 1
+        ? "worker record has a stale heartbeat"
+        : "worker records have stale heartbeats";
     const activeVerb = activeCount === 1 ? "worker is" : "workers are";
-    return `${staleCount} stale RUNNING ${staleWord} detected. The ${activeCount} currently active ${activeVerb} healthy.`;
+    return `${staleCount} ${stalePhrase}. The ${activeCount} currently active ${activeVerb} healthy.`;
   }
   if (data.workers.stale_workers > 0) {
     const staleCount = data.workers.stale_workers;
@@ -376,7 +380,13 @@ export function MonitoringPage() {
                   : "vg-kpi-card--success"
               }`}
             >
-              <span className="vg-kpi-label">Pending Queue Depth</span>
+              <span className="vg-kpi-label vg-kpi-label--with-tip">
+                <span>Pending Queue Depth</span>
+                <InfoTooltip
+                  label="About pending queue depth"
+                  text="Some pending events may be waiting for earlier sequence numbers to be evaluated before they become eligible for processing."
+                />
+              </span>
               <span className="vg-kpi-value">
                 {formatCount(data.metrics.pending_queue_depth)}
               </span>
@@ -495,6 +505,7 @@ export function MonitoringPage() {
                 emptyLabel="No events ingested yet."
                 unitSingular="event"
                 unitPlural="events"
+                fixedPercentDecimals={2}
                 segments={[
                   {
                     label: "EVALUATED",
@@ -584,7 +595,26 @@ export function MonitoringPage() {
                 }
               />
             ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                <div className="vg-worker-legend">
+                  <span>
+                    <strong>Raw Status:</strong> Last persisted worker lifecycle
+                    state.
+                  </span>
+                  <span>
+                    <strong>Derived Health:</strong> Classified by comparing each
+                    heartbeat against observation time (
+                    <span className="vg-mono">
+                      {formatTimestamp(data.workers.observed_at)}
+                    </span>
+                    ) and the{" "}
+                    <span className="vg-mono">
+                      {data.workers.stale_threshold_seconds}s
+                    </span>{" "}
+                    stale threshold.
+                  </span>
+                </div>
+
                 {primaryRows.length === 0 ? (
                   <EmptyState
                     title="No workers in this status group"
