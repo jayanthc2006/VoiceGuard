@@ -1,11 +1,15 @@
 """Event ingestion and call audit query endpoints."""
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from voiceguard.api.deps import get_audit_coordinator, get_db, get_ingestion_service
+from voiceguard.domain import Decision
 from voiceguard.schemas.events import (
     CallAuditResponse,
+    CallListResponse,
     EventIngestRequest,
     EventIngestResponse,
     ReconcileResponse,
@@ -41,6 +45,34 @@ def ingest_event(
     if not outcome.is_new:
         response.status_code = status.HTTP_200_OK
     return outcome.response
+
+
+@router.get("/calls", response_model=CallListResponse)
+def list_calls(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    search: str | None = Query(default=None, max_length=128),
+    status_filter: Literal["ACTIVE", "ENDED"] | None = Query(default=None, alias="status"),
+    decision: Decision | None = Query(
+        default=None,
+        description=(
+            "Filter call sessions by CallSession.highest_decision "
+            "(monotonic call-level severity accumulator: DENY > REVIEW > ALLOW), "
+            "not by individual or latest event decision."
+        ),
+    ),
+    session: Session = Depends(get_db),
+    ingestion_service: EventIngestionService = Depends(get_ingestion_service),
+) -> CallListResponse:
+    """Return a paginated, searchable, filterable list of call sessions."""
+    return ingestion_service.list_calls(
+        session,
+        page=page,
+        page_size=page_size,
+        search=search,
+        status=status_filter,
+        decision=decision,
+    )
 
 
 @router.get("/calls/{external_call_id}/audit", response_model=CallAuditResponse)

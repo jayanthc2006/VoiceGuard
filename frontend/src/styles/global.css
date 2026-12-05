@@ -544,3 +544,215 @@ button {
     padding: 0 16px;
   }
 }
+
+/* M4.2 — KPI Stat Cards, Distribution Bars, Filters, Pagination & Audit Timeline */
+.vg-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 14px;
+}
+
+.vg-kpi-card {
+  background-color: var(--vg-bg-surface);
+  border: 1px solid var(--vg-border-subtle);
+  border-radius: var(--vg-radius-lg);
+  padding: 14px 16px;
+  box-shadow: var(--vg-shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vg-kpi-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--vg-text-muted);
+}
+
+.vg-kpi-value {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--vg-text-primary);
+  font-family: var(--vg-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.vg-kpi-sub {
+  font-size: 11.5px;
+  color: var(--vg-text-secondary);
+}
+
+.vg-bar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vg-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.vg-bar-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+}
+
+.vg-bar-track {
+  height: 8px;
+  border-radius: 999px;
+  background-color: var(--vg-bg-subtle);
+  overflow: hidden;
+}
+
+.vg-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.vg-bar-fill--success { background-color: #059669; }
+.vg-bar-fill--warning { background-color: #d97706; }
+.vg-bar-fill--danger { background-color: #dc2626; }
+.vg-bar-fill--info { background-color: #0284c7; }
+.vg-bar-fill--neutral { background-color: #64748b; }
+
+.vg-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.vg-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 150px;
+}
+
+.vg-field--grow {
+  flex: 1;
+  min-width: 220px;
+}
+
+.vg-field label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--vg-text-secondary);
+}
+
+.vg-input,
+.vg-select {
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--vg-radius-sm);
+  border: 1px solid var(--vg-border-strong);
+  background-color: var(--vg-bg-surface);
+  color: var(--vg-text-primary);
+  font-size: 13px;
+}
+
+.vg-table-row-clickable {
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.vg-table-row-clickable:hover {
+  background-color: var(--vg-bg-canvas);
+}
+
+.vg-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 14px;
+  margin-top: 14px;
+  border-top: 1px solid var(--vg-border-subtle);
+  font-size: 12.5px;
+  color: var(--vg-text-secondary);
+}
+
+.vg-pagination-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vg-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vg-timeline-item {
+  border: 1px solid var(--vg-border-subtle);
+  border-radius: var(--vg-radius-md);
+  padding: 14px 16px;
+  background-color: var(--vg-bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vg-timeline-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.vg-timeline-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.vg-seq-pill {
+  font-family: var(--vg-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: var(--vg-radius-sm);
+  background-color: var(--vg-bg-subtle);
+  color: var(--vg-text-primary);
+}
+
+.vg-finding-box {
+  border-left: 3px solid var(--vg-danger-text);
+  background-color: var(--vg-bg-canvas);
+  padding: 10px 12px;
+  border-radius: 0 var(--vg-radius-sm) var(--vg-radius-sm) 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vg-finding-box--warning {
+  border-left-color: var(--vg-warning-text);
+}
+
+.vg-json-pre {
+  margin: 6px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--vg-radius-sm);
+  background-color: #0f172a;
+  color: #e2e8f0;
+  font-size: 12px;
+  overflow-x: auto;
+  max-height: 280px;
+}
+
+.vg-inline-note {
+  font-size: 12px;
+  color: var(--vg-text-muted);
+  margin: 0;
+}

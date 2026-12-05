@@ -1,6 +1,10 @@
 import { Navigate, Route, Routes } from "react-router-dom";
 import { AppShell } from "./components/layout/AppShell";
+import { CallAuditDetailPage } from "./pages/CallAuditDetailPage";
+import { CallAuditExplorerPage } from "./pages/CallAuditExplorerPage";
+import { DashboardPage } from "./pages/DashboardPage";
 import { MilestoneScopePage } from "./pages/MilestoneScopePage";
+import { PoliciesPage } from "./pages/PoliciesPage";
 import { WorkspaceOverviewPage } from "./pages/WorkspaceOverviewPage";
 
 export function AppRoutes() {
@@ -8,45 +12,10 @@ export function AppRoutes() {
     <Routes>
       <Route element={<AppShell />}>
         <Route path="/" element={<WorkspaceOverviewPage />} />
-        <Route
-          path="/dashboard"
-          element={
-            <MilestoneScopePage
-              title="Safety & Throughput Dashboard"
-              description="Operational throughput, latency percentiles, decision breakdowns, and queue health."
-              milestone="M4.2"
-              endpoints={["GET /api/v1/metrics", "GET /ready"]}
-            />
-          }
-        />
-        <Route
-          path="/audit"
-          element={
-            <MilestoneScopePage
-              title="Call Audit Explorer"
-              description="Inspect single-snapshot call timelines, policy findings, and abandoned-gap reconciliation."
-              milestone="M4.2"
-              endpoints={[
-                "GET /api/v1/calls/{external_call_id}/audit",
-                "POST /api/v1/calls/{external_call_id}/reconcile",
-              ]}
-            />
-          }
-        />
-        <Route
-          path="/policies"
-          element={
-            <MilestoneScopePage
-              title="Safety Policy Registry"
-              description="Review versioned policy definitions, SHA-256 digests, and run stateless policy evaluations."
-              milestone="M4.2"
-              endpoints={[
-                "GET /api/v1/policies/versions",
-                "POST /api/v1/policies/evaluate",
-              ]}
-            />
-          }
-        />
+        <Route path="/dashboard" element={<DashboardPage />} />
+        <Route path="/audit" element={<CallAuditExplorerPage />} />
+        <Route path="/audit/:externalCallId" element={<CallAuditDetailPage />} />
+        <Route path="/policies" element={<PoliciesPage />} />
         <Route
           path="/monitoring"
           element={

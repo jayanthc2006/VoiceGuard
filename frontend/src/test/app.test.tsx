@@ -32,6 +32,13 @@ function createMockApi(
     }),
     getMetrics: vi.fn(),
     ingestEvent: vi.fn(),
+    listCalls: vi.fn().mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 25,
+      total_pages: 0,
+    }),
     getCallAudit: vi.fn(),
     reconcileCallGap: vi.fn(),
     retryFailedEvents: vi.fn(),
@@ -122,9 +129,9 @@ describe("VoiceGuard M4.1 Application Shell & Routing", () => {
     expect(
       screen.getByRole("heading", { name: "Call Audit Explorer" })
     ).toBeInTheDocument();
-    expect(
-      screen.getByText(/Call Audit Explorer is scoped to M4.2/i)
-    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText(/No matching call sessions/i)).toBeInTheDocument();
+    });
 
     await user.click(screen.getByRole("link", { name: /Workers & Queue/i }));
     expect(

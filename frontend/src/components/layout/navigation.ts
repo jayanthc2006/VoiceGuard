@@ -65,6 +65,9 @@ export const NAV_ITEMS: readonly NavItem[] = [
 ] as const;
 
 export function findNavItem(pathname: string): NavItem {
+  if (pathname.startsWith("/audit/")) {
+    return NAV_ITEMS.find((item) => item.path === "/audit") ?? NAV_ITEMS[0]!;
+  }
   return (
     NAV_ITEMS.find((item) => item.path === pathname) ?? NAV_ITEMS[0]!
   );

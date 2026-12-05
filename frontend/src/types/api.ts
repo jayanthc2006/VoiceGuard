@@ -29,6 +29,8 @@ export type Severity = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
 
 export type AuditMode = "sync" | "async";
 
+export type CallStatus = "ACTIVE" | "ENDED";
+
 /** GET /health */
 export interface HealthResponse {
   status: string;
@@ -131,6 +133,40 @@ export interface CallAuditResponse {
   status: string;
   events: CallEventSummary[];
   findings: FindingOut[];
+}
+
+/** GET /api/v1/calls query parameters */
+export interface CallListParams {
+  page?: number;
+  page_size?: number;
+  search?: string;
+  status?: CallStatus;
+  decision?: Decision;
+}
+
+/** GET /api/v1/calls item */
+export interface CallSessionListItem {
+  call_session_id: string;
+  external_call_id: string;
+  agent_id: string;
+  status: string;
+  highest_decision: Decision;
+  event_count: number;
+  finding_count: number;
+  started_at: string;
+  ended_at: string | null;
+  created_at: string;
+  updated_at: string;
+  latest_event_at: string | null;
+}
+
+/** GET /api/v1/calls paginated response */
+export interface CallListResponse {
+  items: CallSessionListItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
 }
 
 /** POST /api/v1/calls/{external_call_id}/reconcile */

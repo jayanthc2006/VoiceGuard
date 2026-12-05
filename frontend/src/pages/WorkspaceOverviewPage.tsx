@@ -185,14 +185,14 @@ export function WorkspaceOverviewPage() {
         >
           <ul style={{ margin: 0, paddingLeft: 18, color: "var(--vg-text-secondary)" }}>
             <li style={{ marginBottom: 8 }}>
-              <code className="vg-mono">GET /api/v1/calls</code> — No paginated
-              call-session listing endpoint exists yet; calls are currently
-              retrieved by exact <code className="vg-mono">external_call_id</code>.
-            </li>
-            <li style={{ marginBottom: 8 }}>
               <code className="vg-mono">GET /api/v1/workers</code> — No
               per-worker heartbeat breakdown endpoint exists yet; only aggregate{" "}
               <code className="vg-mono">active_workers</code> is exposed.
+            </li>
+            <li style={{ marginBottom: 8 }}>
+              <strong>Historical time-series metrics</strong> —{" "}
+              <code className="vg-mono">GET /api/v1/metrics</code> provides
+              point-in-time operational stats only (no time-bucketed history).
             </li>
             <li>
               <strong>Authentication / RBAC</strong> — No auth middleware is

@@ -63,7 +63,7 @@ export function AppShell() {
         </nav>
 
         <div className="vg-sidebar-footer">
-          <span>Iteration: M4.1 Foundation</span>
+          <span>Iteration: M4.2 Core UI</span>
           <span className="vg-mono">
             API: {config.apiBaseUrl || "same-origin"}
           </span>
@@ -87,7 +87,7 @@ export function AppShell() {
 
           <div className="vg-header-right">
             <StatusBadge tone={envTone}>{config.appEnv.toUpperCase()}</StatusBadge>
-            <StatusBadge tone="neutral">M4.1</StatusBadge>
+            <StatusBadge tone="neutral">M4.2</StatusBadge>
           </div>
         </header>
 

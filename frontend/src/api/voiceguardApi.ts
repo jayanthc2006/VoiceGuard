@@ -6,6 +6,8 @@
 import { appConfig } from "../config/env";
 import type {
   CallAuditResponse,
+  CallListParams,
+  CallListResponse,
   EventIngestRequest,
   EventIngestResponse,
   HealthResponse,
@@ -33,6 +35,10 @@ export interface VoiceGuardApiClient {
     request: EventIngestRequest,
     signal?: AbortSignal
   ): Promise<HttpResponse<EventIngestResponse>>;
+  listCalls(
+    params?: CallListParams,
+    signal?: AbortSignal
+  ): Promise<CallListResponse>;
   getCallAudit(
     externalCallId: string,
     signal?: AbortSignal
@@ -90,6 +96,23 @@ export function createVoiceGuardApi(http: HttpClient): VoiceGuardApiClient {
         body: request,
         signal,
       });
+    },
+
+    async listCalls(
+      params: CallListParams = {},
+      signal?: AbortSignal
+    ): Promise<CallListResponse> {
+      const res = await http.request<CallListResponse>("/api/v1/calls", {
+        signal,
+        query: {
+          page: params.page,
+          page_size: params.page_size,
+          search: params.search?.trim() ? params.search.trim() : undefined,
+          status: params.status,
+          decision: params.decision,
+        },
+      });
+      return res.data;
     },
 
     async getCallAudit(
@@ -171,6 +194,12 @@ export const INTEGRATED_API_ENDPOINTS: readonly ApiEndpointDescriptor[] = [
     method: "GET",
     path: "/api/v1/metrics",
     summary: "Throughput, latency percentiles, queue depth, and quality metrics",
+    milestone: "M4.2",
+  },
+  {
+    method: "GET",
+    path: "/api/v1/calls",
+    summary: "Paginated, searchable, filterable call-session list",
     milestone: "M4.2",
   },
   {

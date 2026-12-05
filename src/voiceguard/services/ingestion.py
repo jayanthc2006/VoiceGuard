@@ -1,11 +1,12 @@
 """Idempotent, concurrency-safe event ingestion and ordered call draining."""
 
+import math
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -15,6 +16,8 @@ from voiceguard.policy import compute_canonical_sha256
 from voiceguard.schemas.events import (
     CallAuditResponse,
     CallEventSummary,
+    CallListResponse,
+    CallSessionListItem,
     EventIngestRequest,
     EventIngestResponse,
     FindingOut,
@@ -412,4 +415,105 @@ class EventIngestionService:
                 for ev in events
             ],
             findings=[_serialize_finding(f, ver) for f, ver in finding_rows],
+        )
+
+    def list_calls(
+        self,
+        session: Session,
+        *,
+        page: int = 1,
+        page_size: int = 25,
+        search: str | None = None,
+        status: str | None = None,
+        decision: Decision | None = None,
+    ) -> CallListResponse:
+        """Return a paginated, filtered list of call sessions without N+1 queries."""
+        filters = []
+        if search is not None and search.strip():
+            escaped = (
+                search.strip()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            pattern = f"%{escaped}%"
+            filters.append(
+                or_(
+                    CallSession.external_call_id.ilike(pattern, escape="\\"),
+                    CallSession.agent_id.ilike(pattern, escape="\\"),
+                )
+            )
+        if status is not None:
+            filters.append(CallSession.status == status)
+        if decision is not None:
+            filters.append(CallSession.highest_decision == decision.value)
+
+        total = int(
+            session.scalar(select(func.count(CallSession.id)).where(*filters)) or 0
+        )
+        total_pages = math.ceil(total / page_size) if total > 0 else 0
+        offset = (page - 1) * page_size
+
+        if total == 0 or offset >= total:
+            return CallListResponse(
+                items=[],
+                total=total,
+                page=page,
+                page_size=page_size,
+                total_pages=total_pages,
+            )
+
+        sessions = session.scalars(
+            select(CallSession)
+            .where(*filters)
+            .order_by(CallSession.updated_at.desc(), CallSession.id.desc())
+            .offset(offset)
+            .limit(page_size)
+        ).all()
+
+        session_ids = [cs.id for cs in sessions]
+        event_stats_rows = session.execute(
+            select(
+                CallEvent.call_session_id,
+                func.count(CallEvent.id),
+                func.max(CallEvent.occurred_at),
+            )
+            .where(CallEvent.call_session_id.in_(session_ids))
+            .group_by(CallEvent.call_session_id)
+        ).all()
+        event_stats = {
+            row[0]: (int(row[1]), row[2]) for row in event_stats_rows
+        }
+
+        finding_count_rows = session.execute(
+            select(AuditFinding.call_session_id, func.count(AuditFinding.id))
+            .where(AuditFinding.call_session_id.in_(session_ids))
+            .group_by(AuditFinding.call_session_id)
+        ).all()
+        finding_counts = {row[0]: int(row[1]) for row in finding_count_rows}
+
+        items = [
+            CallSessionListItem(
+                call_session_id=cs.id,
+                external_call_id=cs.external_call_id,
+                agent_id=cs.agent_id,
+                status=cs.status,
+                highest_decision=Decision(cs.highest_decision),
+                event_count=event_stats.get(cs.id, (0, None))[0],
+                finding_count=finding_counts.get(cs.id, 0),
+                started_at=cs.started_at,
+                ended_at=cs.ended_at,
+                created_at=cs.created_at,
+                updated_at=cs.updated_at,
+                latest_event_at=event_stats.get(cs.id, (0, None))[1],
+            )
+            for cs in sessions
+        ]
+
+        return CallListResponse(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
         )

@@ -136,6 +136,33 @@ class CallAuditResponse(BaseModel):
     findings: list[FindingOut]
 
 
+class CallSessionListItem(BaseModel):
+    """Summary row for paginated call-session listing (`GET /api/v1/calls`)."""
+
+    call_session_id: uuid.UUID
+    external_call_id: str
+    agent_id: str
+    status: str
+    highest_decision: Decision
+    event_count: int = Field(ge=0)
+    finding_count: int = Field(ge=0)
+    started_at: datetime
+    ended_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    latest_event_at: datetime | None = None
+
+
+class CallListResponse(BaseModel):
+    """Paginated call-session list response."""
+
+    items: list[CallSessionListItem]
+    total: int = Field(ge=0)
+    page: int = Field(ge=1)
+    page_size: int = Field(ge=1, le=100)
+    total_pages: int = Field(ge=0)
+
+
 class ReconcileResponse(BaseModel):
     """Server-authoritative outcome of an abandoned-gap reconciliation attempt.
 
