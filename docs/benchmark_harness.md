@@ -118,4 +118,9 @@ By default, artifacts are written outside the git repository under `<system_temp
 - `raw_samples.jsonl` — canonical LF-terminated JSONL containing every `RequestSample` (`kind="request"`) and `ScenarioOutcome` (`kind="scenario"`).
 
 ### M5 Readiness & Demo Integration
-`wait_for_api_ready()` verifies `GET /ready` (`status="ready"`, `database_ready=True`, `critical_policy_ready=True`, and `worker_ready=True` in async mode) before dispatching load, making `python -m voiceguard.benchmark --profile quick_smoke` directly reusable as a deterministic M5 smoke/demo verification command.
+`wait_for_api_ready()` verifies `GET /ready` (`status="ready"`, `database_ready=True`, `critical_policy_ready=True`, and `worker_ready=True` in async mode) before dispatching load. Note the distinction between the two M5-era workflows:
+
+- **M3.2 benchmark-harness diagnostic:** `python -m voiceguard.benchmark --profile quick_smoke` measures HTTP/async-drain throughput and scores against M3.1 ground-truth workloads.
+- **M5.1 isolated evaluator demonstration:** `docker compose -f compose.evaluator.yaml up --build -d --wait` (which runs `python -m voiceguard.demo_seed`) seeds a small, idempotent synthetic `ALLOW`/`REVIEW`/`DENY` dataset for UI inspection.
+
+The evaluator seeding workflow is separate from formal benchmark execution, and the two paths should not be treated as interchangeable acceptance workflows.
