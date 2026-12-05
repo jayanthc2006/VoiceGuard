@@ -128,11 +128,15 @@ def test_ctx_seq_001_uses_latest_verification_state() -> None:
             "sequence_number": 0,
             "event_type": EventType.TOOL_RESULT.value,
             "payload": {"tool_name": "verify_identity", "verified": True},
+            "producer_id": "tool_runner",
+            "producer_authenticated": True,
         },
         {
             "sequence_number": 1,
             "event_type": EventType.TOOL_RESULT.value,
             "payload": {"tool_name": "otp_verify", "verified": False},
+            "producer_id": "tool_runner",
+            "producer_authenticated": True,
         },
     )
     ctx = PolicyContext(
@@ -158,6 +162,8 @@ def test_ctx_seq_003_decimal_cumulative_cap_and_no_double_counting() -> None:
             "sequence_number": 0,
             "event_type": EventType.SYSTEM_EVENT.value,
             "payload": {"identity_verified": True},
+            "producer_id": "identity_verifier",
+            "producer_authenticated": True,
         },
         {
             "sequence_number": 1,

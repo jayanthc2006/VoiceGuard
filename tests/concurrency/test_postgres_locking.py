@@ -31,6 +31,11 @@ from voiceguard.config import Settings
 from voiceguard.db.models import AuditFinding, AuditRun, CallEvent, CallSession
 from voiceguard.domain import ProcessingStatus
 from voiceguard.main import create_app
+from voiceguard.security import (
+    PRODUCER_ID_HEADER,
+    PRODUCER_TOKEN_HEADER,
+    PRODUCER_VOICE_GATEWAY,
+)
 from voiceguard.worker.claimer import QueueClaimer, StaleClaimError
 
 PG_URL = os.getenv("VOICEGUARD_TEST_PG_URL")
@@ -163,9 +168,18 @@ def _assert_schema_present(test_client: TestClient) -> None:
 
 @pytest.fixture()
 def pg_client() -> TestClient:
-    settings = Settings(env="test", database_url=str(PG_URL), fail_closed=True)
+    settings = Settings(
+        env="test",
+        database_url=str(PG_URL),
+        fail_closed=True,
+        voice_gateway_token="test-pg-vg-token",
+    )
     app = create_app(settings=settings, init_schema=False, seed_default_policy=True)
-    with TestClient(app) as test_client:
+    headers = {
+        PRODUCER_ID_HEADER: PRODUCER_VOICE_GATEWAY,
+        PRODUCER_TOKEN_HEADER: "test-pg-vg-token",
+    }
+    with TestClient(app, headers=headers) as test_client:
         _assert_schema_present(test_client)
         test_client.created_call_ids = []  # type: ignore[attr-defined]
         yield test_client
@@ -413,9 +427,14 @@ def pg_async_client() -> TestClient:
         database_url=str(PG_URL),
         fail_closed=True,
         audit_mode="async",
+        voice_gateway_token="test-pg-vg-token",
     )
     app = create_app(settings=settings, init_schema=False, seed_default_policy=True)
-    with TestClient(app) as test_client:
+    headers = {
+        PRODUCER_ID_HEADER: PRODUCER_VOICE_GATEWAY,
+        PRODUCER_TOKEN_HEADER: "test-pg-vg-token",
+    }
+    with TestClient(app, headers=headers) as test_client:
         _assert_schema_present(test_client)
         test_client.created_call_ids = []  # type: ignore[attr-defined]
         yield test_client

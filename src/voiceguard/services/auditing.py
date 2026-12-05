@@ -141,6 +141,8 @@ def _load_call_history(
             "event_decision": row.event_decision,
             "occurred_at": _as_utc(row.occurred_at).isoformat(),
             "has_critical_deny": row.id in critical_deny_event_ids,
+            "producer_id": row.producer_id,
+            "producer_authenticated": bool(row.producer_authenticated),
         }
         for row in history_rows
     )

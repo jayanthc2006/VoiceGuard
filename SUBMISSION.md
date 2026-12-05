@@ -1,7 +1,7 @@
 # VoiceGuard — Technical Submission
 
 - **Challenge:** Yubi Engineering Campus Challenge — Problem 4: AI Voice Agent Safety & Invariant Verification
-- **Candidate:** `<Candidate Name>` | **Roll No:** `<Roll Number>`
+- **Candidate:** `Jayanth Chinthala` | **Roll No:** `23BCE2005`
 - **Repository:** `<GitHub Repository URL>` | **Frozen Commit:** `<Frozen Target Commit SHA>`
 
 ## 1. Problem Definition
@@ -12,7 +12,7 @@ Autonomous voice agents in customer support and financial workflows risk PII/PCI
 
 VoiceGuard audits normalized voice-agent conversation and tool-intent events (`user_utterance`, `agent_utterance`, `tool_call`, `system_event`, `call_ended`) against versioned policies. `POST /api/v1/events` runs synchronous critical checks, persists events in PostgreSQL for ordered asynchronous worker evaluation, writes `AuditFinding`/`AuditRun` records, and serves audits via `GET /api/v1/calls/{id}/audit` and the console.
 
-`compose.evaluator.yaml` runs `python -m voiceguard.demo_seed`, submitting three deterministic, idempotent synthetic calls via the API without executing external tools: `demo-allow-001` (`ALLOW`, `lookup_faq`), `demo-review-001` (`REVIEW`, verified `issue_fee_waiver`, `DET-TOOL-003`), and `demo-deny-001` (`DENY`, `DET-INJ-001`, `export_all_pii`/`DET-TOOL-001`).
+`compose.evaluator.yaml` runs `python -m voiceguard.demo_seed`, submitting three deterministic, idempotent synthetic calls via the API without executing external tools: `demo-allow-001` (`ALLOW`, `lookup_faq`), `demo-review-001` (`REVIEW`, verified `issue_fee_waiver`, `DET-TOOL-003`), and `demo-deny-001` (`DENY`, `DET-INJ-002`, `DET-INJ-001`, `DET-TOOL-001`, `CTX-SEQ-004`).
 
 ## 3. User Interface Design
 
@@ -38,8 +38,8 @@ Windows 11 host, Python 3.12.10, PostgreSQL 17.12, Docker Desktop VM (16 vCPUs, 
 - **E3 (event-batch 10× burst, `11.5741` target):** **Not achieved.** Post-optimization reached `5.4603 calls/sec` (`47.18%`), `60.000 req/s`, `P95 = 1,318.73 ms`.
 - **Worker scaling (`N=1,2,3`):** E5a (unpaced) `36.673 → 57.409 → 59.535 ev/s`; E5b (accelerated event-paced) `38.873 → 53.927 → 52.669 ev/s`. `N=2` was optimal; `N=3` showed diminishing returns.
 - **E6 short soak (~5 min):** `1,199/1,199` completed, `11.586 ev/s`, `P95 = 35.56 ms` (not 24-hour endurance).
-- **Quality, SQL invariants & suite:** Across 45 formal runs, accuracy and macro-F1 were `1.0` with `0` critical `DENY→ALLOW` misses. Persisted `sql_invariants.json` passed `308/308` across 44 E0a–E5b runs; E6's `7/7` was interactive (no persisted file). The PostgreSQL-enabled backend regression suite recorded `162` passed, `1` intentionally skipped, `0` failures at `25822b7` (audit-read interleaving test uses SQLite WAL, not PostgreSQL `READ COMMITTED`).
-- **M5.1 evaluator startup:** `92.94s` cold (builds + fresh volume), `18.18s` repeat—within 180s gate (separate from E0b).
+- **Quality, SQL invariants & suite:** Across 45 formal runs, accuracy and macro-F1 were `1.0` with `0` critical `DENY→ALLOW` misses. Persisted `sql_invariants.json` passed `308/308` across 44 E0a–E5b runs; E6's `7/7` was interactive (no persisted file). The PostgreSQL-enabled backend regression suite recorded `162` passed, `1` intentionally skipped, `0` failures at `1faa459` (audit-read interleaving test uses SQLite WAL, not PostgreSQL `READ COMMITTED`).
+- **Evaluator startup (<180s gate):** Final integrated acceptance passed in `38.89s` (fresh isolated volume, cached image layers), distinct from historical M5.1 cold-start (`92.94s`, full builds + pulls) and repeat (`18.18s`) runs and separate from E0b.
 
 ## 7. Trade-Off Analysis & Scalability Limits
 

@@ -102,7 +102,14 @@ class EventIngestionService:
         self.audit_coordinator = audit_coordinator
         self._call_locks = _CallLockPool()
 
-    def ingest_event(self, session: Session, request: EventIngestRequest) -> IngestOutcome:
+    def ingest_event(
+        self,
+        session: Session,
+        request: EventIngestRequest,
+        *,
+        producer_id: str | None = None,
+        producer_authenticated: bool = False,
+    ) -> IngestOutcome:
         """Persist and audit a normalized call event idempotently under call-level locking."""
         payload_sha256 = compute_canonical_sha256(request.payload)
 
@@ -133,6 +140,8 @@ class EventIngestionService:
                 payload_sha256=payload_sha256,
                 occurred_at=request.occurred_at,
                 processing_status=ProcessingStatus.PENDING.value,
+                producer_id=producer_id,
+                producer_authenticated=producer_authenticated,
             )
 
             try:
@@ -411,6 +420,8 @@ class EventIngestionService:
                     next_retry_at=ev.next_retry_at,
                     dead_lettered_at=ev.dead_lettered_at,
                     dead_letter_reason=ev.dead_letter_reason,
+                    producer_id=ev.producer_id,
+                    producer_authenticated=bool(ev.producer_authenticated),
                 )
                 for ev in events
             ],

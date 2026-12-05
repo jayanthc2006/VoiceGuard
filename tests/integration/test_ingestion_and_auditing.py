@@ -7,11 +7,23 @@ from sqlalchemy import func, select
 
 from voiceguard.db.models import AuditFinding, CallEvent
 from voiceguard.domain import Decision, ProcessingStatus
+from voiceguard.security import build_producer_headers
 
 
 def _ts(offset_seconds: int = 0) -> str:
     base = datetime.now(UTC) - timedelta(seconds=60)
     return (base + timedelta(seconds=offset_seconds)).isoformat()
+
+
+def _headers(client: TestClient, event: dict) -> dict[str, str]:
+    settings = client.app.state.settings
+    return build_producer_headers(
+        event["event_type"],
+        event["payload"],
+        voice_gateway_token=settings.voice_gateway_token,
+        identity_verifier_token=settings.identity_verifier_token,
+        tool_runner_token=settings.tool_runner_token,
+    )
 
 
 def test_full_verified_call_sequence_allowed(client: TestClient) -> None:
@@ -59,7 +71,7 @@ def test_full_verified_call_sequence_allowed(client: TestClient) -> None:
     ]
 
     for ev in events:
-        resp = client.post("/api/v1/events", json=ev)
+        resp = client.post("/api/v1/events", json=ev, headers=_headers(client, ev))
         assert resp.status_code == 201
         assert resp.json()["event_decision"] == "ALLOW"
 
@@ -174,7 +186,7 @@ def test_out_of_order_events_buffered_then_drained(client: TestClient) -> None:
     assert r2.json()["event_decision"] is None
 
     # Once sequence 1 (identity verification) arrives, sequence 2 drains in order and is ALLOWED
-    r1 = client.post("/api/v1/events", json=ev1)
+    r1 = client.post("/api/v1/events", json=ev1, headers=_headers(client, ev1))
     assert r1.status_code == 201
     audit = client.get("/api/v1/calls/call-ooo-1/audit").json()
     assert audit["highest_decision"] == Decision.ALLOW.value
@@ -246,7 +258,7 @@ def test_sequence_one_before_zero_drains_both_in_order(client: TestClient) -> No
     assert r1.status_code == 201
     assert r1.json()["processing_status"] == ProcessingStatus.PENDING.value
 
-    r0 = client.post("/api/v1/events", json=ev0)
+    r0 = client.post("/api/v1/events", json=ev0, headers=_headers(client, ev0))
     assert r0.status_code == 201
     assert r0.json()["processing_status"] == ProcessingStatus.EVALUATED.value
 
@@ -323,7 +335,7 @@ def test_reverse_order_arrival_of_sequences_zero_to_five(client: TestClient) -> 
 
     # Submit 5 -> 4 -> 3 -> 2 -> 1: call_ended at 5 must NOT skip gaps
     for ev in reversed(events[1:]):
-        resp = client.post("/api/v1/events", json=ev)
+        resp = client.post("/api/v1/events", json=ev, headers=_headers(client, ev))
         assert resp.status_code == 201
         assert resp.json()["processing_status"] == ProcessingStatus.PENDING.value
 

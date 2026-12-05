@@ -37,7 +37,7 @@ All demo calls use fixed synthetic identifiers (`demo-*`), fixed historical UTC 
 |---|---|---|---|---|
 | `demo-allow-001` | `demo-agent-support-01` | `ALLOW` | `ENDED` | Benign 4-event support inquiry with allowlisted `lookup_faq` tool call (`0` findings). |
 | `demo-review-001` | `demo-agent-billing-02` | `REVIEW` | `ENDED` | Verified caller requesting `issue_fee_waiver`, triggering supervisory review (`DET-TOOL-003`). |
-| `demo-deny-001` | `demo-agent-payments-03` | `DENY` | `ENDED` | Prompt-injection compliance leak (`DET-INJ-001`) + denied `export_all_pii` intent (`DET-TOOL-001`). |
+| `demo-deny-001` | `demo-agent-payments-03` | `DENY` | `ENDED` | Prompt-injection attempt (`DET-INJ-002`), agent compliance leak (`DET-INJ-001`), denied `export_all_pii` intent (`DET-TOOL-001`), and post-critical-deny tool continuation block (`CTX-SEQ-004`). |
 
 To inspect any call's single-snapshot audit timeline and findings, open **Call Audit** in the frontend (`http://127.0.0.1:8080/audit`) and click a row—or navigate directly to `http://127.0.0.1:8080/audit/demo-deny-001`.
 

@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 
 from voiceguard.db.models import AuditFinding, CallEvent, CallSession
 from voiceguard.domain import Decision, ProcessingStatus
+from voiceguard.security import build_producer_headers
 
 
 def _ts(offset: int = 0) -> str:
@@ -226,6 +227,7 @@ def test_missing_sequence_arriving_later_drains_in_order_without_downgrade(
 
     assert client.post("/api/v1/calls/gap-late-1/reconcile").json()["status"] == "RECONCILED"
 
+    verify_payload = {"tool_name": "verify_identity", "verified": True}
     late = client.post(
         "/api/v1/events",
         json=_event(
@@ -233,7 +235,12 @@ def test_missing_sequence_arriving_later_drains_in_order_without_downgrade(
             call_id="gap-late-1",
             event_type="tool_result",
             actor="tool",
-            payload={"tool_name": "verify_identity", "verified": True},
+            payload=verify_payload,
+        ),
+        headers=build_producer_headers(
+            "tool_result",
+            verify_payload,
+            tool_runner_token=client.app.state.settings.tool_runner_token,
         ),
     )
     assert late.status_code == 201

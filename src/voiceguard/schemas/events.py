@@ -122,6 +122,8 @@ class CallEventSummary(BaseModel):
     next_retry_at: datetime | None = None
     dead_lettered_at: datetime | None = None
     dead_letter_reason: str | None = None
+    producer_id: str | None = None
+    producer_authenticated: bool = False
 
 
 class CallAuditResponse(BaseModel):

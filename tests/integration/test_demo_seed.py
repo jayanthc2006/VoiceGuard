@@ -18,11 +18,16 @@ from voiceguard.worker.runner import AuditWorker
 
 
 def _make_client_requester(client: TestClient):
-    def _req(method: str, path: str, payload: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+    def _req(
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
         if method == "GET":
-            resp = client.get(path)
+            resp = client.get(path, headers=headers)
         elif method == "POST":
-            resp = client.post(path, json=payload)
+            resp = client.post(path, json=payload, headers=headers)
         else:
             raise AssertionError(f"Unsupported HTTP method in test: {method}")
         return resp.status_code, resp.json()
@@ -53,6 +58,9 @@ def test_demo_seed_end_to_end_sync_and_idempotent_replay(tmp_path: Path) -> None
         database_url=f"sqlite:///{db_path}",
         audit_mode="sync",
         fail_closed=True,
+        voice_gateway_token="test-demo-vg-token",
+        identity_verifier_token="test-demo-id-token",
+        tool_runner_token="test-demo-tool-token",
     )
     app = create_app(settings=settings, init_schema=True, seed_default_policy=True)
 
@@ -65,6 +73,9 @@ def test_demo_seed_end_to_end_sync_and_idempotent_replay(tmp_path: Path) -> None
             eval_timeout_seconds=5.0,
             poll_interval_seconds=0.05,
             requester=req,
+            voice_gateway_token="test-demo-vg-token",
+            identity_verifier_token="test-demo-id-token",
+            tool_runner_token="test-demo-tool-token",
         )
         assert first["status"] == "ok"
         assert first["scenarios_verified"] == 3
@@ -93,6 +104,9 @@ def test_demo_seed_end_to_end_sync_and_idempotent_replay(tmp_path: Path) -> None
             eval_timeout_seconds=5.0,
             poll_interval_seconds=0.05,
             requester=req,
+            voice_gateway_token="test-demo-vg-token",
+            identity_verifier_token="test-demo-id-token",
+            tool_runner_token="test-demo-tool-token",
         )
         assert second["status"] == "ok"
         assert second["events_created"] == 0
@@ -111,6 +125,9 @@ def test_demo_seed_async_worker_evaluation_and_timeout_handling(tmp_path: Path) 
         database_url=f"sqlite:///{db_path}",
         audit_mode="async",
         fail_closed=True,
+        voice_gateway_token="test-demo-vg-token",
+        identity_verifier_token="test-demo-id-token",
+        tool_runner_token="test-demo-tool-token",
     )
     app = create_app(settings=settings, init_schema=True, seed_default_policy=True)
 
@@ -141,12 +158,15 @@ def test_demo_seed_async_worker_evaluation_and_timeout_handling(tmp_path: Path) 
         worker.write_heartbeat("RUNNING")
 
         def _draining_requester(
-            method: str, path: str, payload: dict[str, Any] | None
+            method: str,
+            path: str,
+            payload: dict[str, Any] | None,
+            headers: dict[str, str] | None = None,
         ) -> tuple[int, dict[str, Any]]:
             if method == "GET" and path.endswith("/audit"):
                 while worker.run_once():
                     pass
-            return req(method, path, payload)
+            return req(method, path, payload, headers)
 
         result = run_demo_seed(
             api_url="http://testserver",
@@ -154,6 +174,9 @@ def test_demo_seed_async_worker_evaluation_and_timeout_handling(tmp_path: Path) 
             eval_timeout_seconds=5.0,
             poll_interval_seconds=0.05,
             requester=_draining_requester,
+            voice_gateway_token="test-demo-vg-token",
+            identity_verifier_token="test-demo-id-token",
+            tool_runner_token="test-demo-tool-token",
         )
         assert result["status"] == "ok"
         assert result["audit_mode"] == "async"
@@ -165,7 +188,10 @@ def test_demo_seed_fails_on_unexpected_ingestion_error() -> None:
     """Unexpected HTTP errors during ingestion raise actionable DemoSeedError."""
 
     def _failing_req(
-        method: str, path: str, _payload: dict[str, Any] | None
+        method: str,
+        path: str,
+        _payload: dict[str, Any] | None,
+        _headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         if path == "/ready":
             return 200, {

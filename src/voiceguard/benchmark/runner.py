@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import json
+import os
 import platform
 import random
 import tempfile
@@ -29,6 +30,7 @@ from voiceguard.domain import Decision, EventType, ProcessingStatus
 from voiceguard.schemas.events import CallAuditResponse, EventIngestResponse, ReconcileResponse
 from voiceguard.schemas.health import ReadinessResponse
 from voiceguard.schemas.metrics import ObservabilityMetricsResponse
+from voiceguard.security import build_producer_headers
 from voiceguard.workload import (
     GroundTruthScenario,
     MaterializedEventRequest,
@@ -519,6 +521,23 @@ class BenchmarkRunner:
         # as an idempotent replay (HTTP 200, idempotent_replay=True), never a duplicate event.
         content = json.dumps(body, separators=(",", ":")).encode("utf-8")
         headers = {"Content-Type": "application/json"}
+        raw_event_type = body.get("event_type")
+        raw_payload = body.get("payload")
+        if isinstance(raw_event_type, str) and isinstance(raw_payload, dict):
+            try:
+                headers.update(
+                    build_producer_headers(
+                        EventType(raw_event_type),
+                        raw_payload,
+                        voice_gateway_token=os.environ.get("VOICEGUARD_VOICE_GATEWAY_TOKEN"),
+                        identity_verifier_token=os.environ.get(
+                            "VOICEGUARD_IDENTITY_VERIFIER_TOKEN"
+                        ),
+                        tool_runner_token=os.environ.get("VOICEGUARD_TOOL_RUNNER_TOKEN"),
+                    )
+                )
+            except ValueError:
+                pass
 
         attempts = 0
         original_transport_error: str | None = None

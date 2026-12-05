@@ -23,7 +23,7 @@ from sqlalchemy import create_engine, inspect, text
 
 PG_URL = os.getenv("VOICEGUARD_TEST_PG_URL")
 ALLOW_ANY_DB = os.getenv("VOICEGUARD_TEST_PG_ALLOW_ANY_DB") == "1"
-HEAD_REVISION = "0004_one_processing_per_call"
+HEAD_REVISION = "0005_event_producer_provenance"
 PARTIAL_PROCESSING_INDEX = "uq_call_events_one_processing_per_session"
 EXPECTED_TABLES = {
     "call_sessions",
@@ -45,6 +45,10 @@ EXPECTED_RETRY_EVENT_COLUMNS = {
     "next_retry_at",
     "dead_lettered_at",
     "dead_letter_reason",
+}
+EXPECTED_PROVENANCE_EVENT_COLUMNS = {
+    "producer_id",
+    "producer_authenticated",
 }
 EXPECTED_UNIQUE_CONSTRAINTS = {
     "uq_call_sessions_external_call_id",
@@ -127,6 +131,7 @@ def test_postgres_migration_upgrade_reaches_head_with_expected_schema(
         call_event_columns = {col["name"] for col in inspector.get_columns("call_events")}
         assert EXPECTED_WORKER_EVENT_COLUMNS <= call_event_columns
         assert EXPECTED_RETRY_EVENT_COLUMNS <= call_event_columns
+        assert EXPECTED_PROVENANCE_EVENT_COLUMNS <= call_event_columns
 
         call_event_indexes = {idx["name"] for idx in inspector.get_indexes("call_events")}
         assert PARTIAL_PROCESSING_INDEX in call_event_indexes
@@ -184,8 +189,25 @@ def test_postgres_migration_upgrade_from_empty_database() -> None:
                 cols = {col["name"] for col in inspector.get_columns("call_events")}
                 assert EXPECTED_WORKER_EVENT_COLUMNS <= cols
                 assert EXPECTED_RETRY_EVENT_COLUMNS <= cols
+                assert EXPECTED_PROVENANCE_EVENT_COLUMNS <= cols
                 idx_names = {idx["name"] for idx in inspector.get_indexes("call_events")}
                 assert PARTIAL_PROCESSING_INDEX in idx_names
+            finally:
+                engine.dispose()
+
+            # Verify 0005 downgrade cleanly removes producer provenance columns
+            command.downgrade(cfg, "0004_one_processing_per_call")
+            engine = create_engine(temp_url)
+            try:
+                with engine.connect() as conn:
+                    assert (
+                        MigrationContext.configure(conn).get_current_revision()
+                        == "0004_one_processing_per_call"
+                    )
+                inspector = inspect(engine)
+                cols = {col["name"] for col in inspector.get_columns("call_events")}
+                assert EXPECTED_PROVENANCE_EVENT_COLUMNS.isdisjoint(cols)
+                assert EXPECTED_RETRY_EVENT_COLUMNS <= cols
             finally:
                 engine.dispose()
 

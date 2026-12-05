@@ -56,6 +56,9 @@ class Settings(BaseSettings):
             "http://127.0.0.1:5173",
         ]
     )
+    voice_gateway_token: str | None = Field(default=None)
+    identity_verifier_token: str | None = Field(default=None)
+    tool_runner_token: str | None = Field(default=None)
 
     @model_validator(mode="after")
     def validate_retry_bounds(self) -> "Settings":

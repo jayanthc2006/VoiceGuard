@@ -11,6 +11,11 @@ from fastapi.testclient import TestClient
 
 from voiceguard.config import Settings
 from voiceguard.main import create_app
+from voiceguard.security import (
+    PRODUCER_ID_HEADER,
+    PRODUCER_TOKEN_HEADER,
+    PRODUCER_VOICE_GATEWAY,
+)
 
 
 def pytest_collection_modifyitems(items):
@@ -97,12 +102,19 @@ def test_settings(db_url: str) -> Settings:
         env="test",
         database_url=db_url,
         fail_closed=True,
+        voice_gateway_token="test-voice-gateway-token",
+        identity_verifier_token="test-identity-verifier-token",
+        tool_runner_token="test-tool-runner-token",
     )
 
 
 @pytest.fixture()
 def client(test_settings: Settings):
-    """Provide a FastAPI TestClient with lifespan startup/shutdown executed."""
+    """Provide a FastAPI TestClient authenticated as voice_gateway by default."""
     app = create_app(settings=test_settings, init_schema=False, seed_default_policy=True)
-    with TestClient(app) as test_client:
+    default_headers = {
+        PRODUCER_ID_HEADER: PRODUCER_VOICE_GATEWAY,
+        PRODUCER_TOKEN_HEADER: test_settings.voice_gateway_token or "",
+    }
+    with TestClient(app, headers=default_headers) as test_client:
         yield test_client

@@ -13,6 +13,11 @@ from voiceguard.db.models import AuditFinding, AuditRun, CallEvent, PolicyVersio
 from voiceguard.domain import Decision, ProcessingStatus
 from voiceguard.main import create_app
 from voiceguard.policy import DEFAULT_POLICY_CONFIG, compute_canonical_sha256
+from voiceguard.security import (
+    PRODUCER_ID_HEADER,
+    PRODUCER_TOKEN_HEADER,
+    PRODUCER_VOICE_GATEWAY,
+)
 from voiceguard.worker import AuditWorker, QueueClaimer
 
 
@@ -35,9 +40,16 @@ def _make_async_client_and_worker(
         worker_lease_seconds=lease_seconds,
         worker_heartbeat_interval_seconds=5,
         worker_heartbeat_stale_seconds=15,
+        voice_gateway_token="test-worker-vg-token",
     )
     app = create_app(settings=settings, init_schema=False, seed_default_policy=True)
-    client = TestClient(app)
+    client = TestClient(
+        app,
+        headers={
+            PRODUCER_ID_HEADER: PRODUCER_VOICE_GATEWAY,
+            PRODUCER_TOKEN_HEADER: "test-worker-vg-token",
+        },
+    )
     claimer = QueueClaimer(
         session_factory=app.state.session_factory,
         lease_seconds=lease_seconds,

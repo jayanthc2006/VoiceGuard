@@ -22,7 +22,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-HttpRequester = Callable[[str, str, dict[str, Any] | None], tuple[int, dict[str, Any]]]
+from voiceguard.domain import EventType
+from voiceguard.security import build_producer_headers
+
+HttpRequester = Callable[
+    [str, str, dict[str, Any] | None, dict[str, str] | None], tuple[int, dict[str, Any]]
+]
 
 
 @dataclass(frozen=True)
@@ -233,13 +238,18 @@ def _make_urllib_requester(base_url: str, timeout_seconds: float = 10.0) -> Http
     normalized = base_url.rstrip("/")
 
     def _request(
-        method: str, path: str, payload: dict[str, Any] | None
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+        extra_headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         url = f"{normalized}{path}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {"Accept": "application/json"}
         if data is not None:
             headers["Content-Type"] = "application/json"
+        if extra_headers:
+            headers.update(extra_headers)
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
@@ -271,7 +281,7 @@ def wait_for_api_ready(
 
     while True:
         try:
-            status_code, body = requester("GET", "/ready", None)
+            status_code, body = requester("GET", "/ready", None, None)
             if (
                 status_code == 200
                 and body.get("status") == "ready"
@@ -312,7 +322,7 @@ def _wait_for_call_evaluated(
     last_state = "not retrieved"
 
     while True:
-        status_code, audit = requester("GET", path, None)
+        status_code, audit = requester("GET", path, None, None)
         if status_code == 200:
             events = audit.get("events", [])
             statuses = [ev.get("processing_status") for ev in events]
@@ -376,12 +386,30 @@ def run_demo_seed(
     ready_timeout_seconds: float = 60.0,
     eval_timeout_seconds: float = 30.0,
     poll_interval_seconds: float = 0.25,
+    voice_gateway_token: str | None = None,
+    identity_verifier_token: str | None = None,
+    tool_runner_token: str | None = None,
     requester: HttpRequester | None = None,
     scenarios: tuple[DemoScenarioSpec, ...] = DEMO_SCENARIOS,
 ) -> dict[str, Any]:
     """Seed and verify all deterministic demo calls through the real VoiceGuard API."""
     started = time.monotonic()
     req = requester or _make_urllib_requester(api_url)
+    vg_token = (
+        voice_gateway_token
+        if voice_gateway_token is not None
+        else os.environ.get("VOICEGUARD_VOICE_GATEWAY_TOKEN")
+    )
+    id_token = (
+        identity_verifier_token
+        if identity_verifier_token is not None
+        else os.environ.get("VOICEGUARD_IDENTITY_VERIFIER_TOKEN")
+    )
+    tr_token = (
+        tool_runner_token
+        if tool_runner_token is not None
+        else os.environ.get("VOICEGUARD_TOOL_RUNNER_TOKEN")
+    )
 
     readiness = wait_for_api_ready(
         req,
@@ -408,7 +436,14 @@ def run_demo_seed(
                 "occurred_at": ev.occurred_at,
                 "payload": ev.payload,
             }
-            status_code, resp_body = req("POST", "/api/v1/events", body_req)
+            headers = build_producer_headers(
+                EventType(ev.event_type),
+                ev.payload,
+                voice_gateway_token=vg_token,
+                identity_verifier_token=id_token,
+                tool_runner_token=tr_token,
+            )
+            status_code, resp_body = req("POST", "/api/v1/events", body_req, headers or None)
             if status_code == 201:
                 created_events += 1
                 scenario_created += 1
@@ -481,6 +516,27 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=float(os.environ.get("VOICEGUARD_DEMO_EVAL_TIMEOUT", "30")),
         help="Max seconds to wait for each demo call to drain (default: 30).",
     )
+    parser.add_argument(
+        "--voice-gateway-token",
+        default=os.environ.get("VOICEGUARD_VOICE_GATEWAY_TOKEN"),
+        help=(
+            "Trusted voice_gateway producer token "
+            "(default: VOICEGUARD_VOICE_GATEWAY_TOKEN)."
+        ),
+    )
+    parser.add_argument(
+        "--identity-verifier-token",
+        default=os.environ.get("VOICEGUARD_IDENTITY_VERIFIER_TOKEN"),
+        help=(
+            "Trusted identity_verifier producer token "
+            "(default: VOICEGUARD_IDENTITY_VERIFIER_TOKEN)."
+        ),
+    )
+    parser.add_argument(
+        "--tool-runner-token",
+        default=os.environ.get("VOICEGUARD_TOOL_RUNNER_TOKEN"),
+        help="Trusted tool_runner producer token (default: VOICEGUARD_TOOL_RUNNER_TOKEN).",
+    )
     return parser.parse_args(argv)
 
 
@@ -491,6 +547,9 @@ def main(argv: list[str] | None = None) -> int:
             api_url=args.api_url,
             ready_timeout_seconds=args.ready_timeout,
             eval_timeout_seconds=args.eval_timeout,
+            voice_gateway_token=args.voice_gateway_token,
+            identity_verifier_token=args.identity_verifier_token,
+            tool_runner_token=args.tool_runner_token,
         )
     except DemoSeedError as exc:
         print(f"ERROR: demo_seed failed: {exc}", file=sys.stderr)

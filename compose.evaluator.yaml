@@ -46,6 +46,10 @@ services:
       VOICEGUARD_FAIL_CLOSED: "true"
       VOICEGUARD_AUDIT_MODE: async
       VOICEGUARD_CORS_ALLOWED_ORIGINS: '["http://localhost:${EVAL_FRONTEND_PORT:-8080}","http://127.0.0.1:${EVAL_FRONTEND_PORT:-8080}"]'
+      # Local-only evaluator demonstration producer tokens (never for production deployment)
+      VOICEGUARD_VOICE_GATEWAY_TOKEN: ${EVAL_VOICE_GATEWAY_TOKEN:-vg-eval-local-voice-gateway-token}
+      VOICEGUARD_IDENTITY_VERIFIER_TOKEN: ${EVAL_IDENTITY_VERIFIER_TOKEN:-vg-eval-local-identity-verifier-token}
+      VOICEGUARD_TOOL_RUNNER_TOKEN: ${EVAL_TOOL_RUNNER_TOKEN:-vg-eval-local-tool-runner-token}
     ports:
       - "127.0.0.1:${EVAL_API_PORT:-8001}:8000"
     depends_on:
@@ -90,6 +94,11 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: ${EVAL_STACK_NAME:-voiceguard-eval}-seed
+    environment:
+      # Must match eval-api local-only evaluator producer tokens
+      VOICEGUARD_VOICE_GATEWAY_TOKEN: ${EVAL_VOICE_GATEWAY_TOKEN:-vg-eval-local-voice-gateway-token}
+      VOICEGUARD_IDENTITY_VERIFIER_TOKEN: ${EVAL_IDENTITY_VERIFIER_TOKEN:-vg-eval-local-identity-verifier-token}
+      VOICEGUARD_TOOL_RUNNER_TOKEN: ${EVAL_TOOL_RUNNER_TOKEN:-vg-eval-local-tool-runner-token}
     command:
       [
         "python",

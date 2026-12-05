@@ -125,6 +125,10 @@ class CallEvent(TimestampMixin, Base):
         DateTime(timezone=True), nullable=True
     )
     dead_letter_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    producer_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    producer_authenticated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
 
     call_session: Mapped[CallSession] = relationship(back_populates="events")
     findings: Mapped[list["AuditFinding"]] = relationship(back_populates="call_event")

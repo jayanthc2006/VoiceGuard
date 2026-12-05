@@ -2,10 +2,16 @@
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
-from voiceguard.api.deps import get_audit_coordinator, get_db, get_ingestion_service
+from voiceguard.api.deps import (
+    get_app_settings,
+    get_audit_coordinator,
+    get_db,
+    get_ingestion_service,
+)
+from voiceguard.config import Settings
 from voiceguard.domain import Decision
 from voiceguard.schemas.events import (
     CallAuditResponse,
@@ -13,6 +19,14 @@ from voiceguard.schemas.events import (
     EventIngestRequest,
     EventIngestResponse,
     ReconcileResponse,
+)
+from voiceguard.security import (
+    PRODUCER_ID_HEADER,
+    PRODUCER_TOKEN_HEADER,
+    ProducerAuthenticationError,
+    ProducerAuthorizationError,
+    authenticate_event_producer,
+    authorize_event_for_producer,
 )
 from voiceguard.services import (
     GAP_POLICY_UNAVAILABLE,
@@ -30,12 +44,36 @@ router = APIRouter(prefix="/api/v1", tags=["events"])
 def ingest_event(
     payload: EventIngestRequest,
     response: Response,
+    producer_id_header: str | None = Header(default=None, alias=PRODUCER_ID_HEADER),
+    producer_token_header: str | None = Header(default=None, alias=PRODUCER_TOKEN_HEADER),
     session: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
     ingestion_service: EventIngestionService = Depends(get_ingestion_service),
 ) -> EventIngestResponse:
     """Ingest a normalized voice event idempotently and run safety auditing."""
     try:
-        outcome = ingestion_service.ingest_event(session, payload)
+        producer = authenticate_event_producer(
+            producer_id_header, producer_token_header, settings
+        )
+        authorize_event_for_producer(payload.event_type, payload.payload, producer)
+    except ProducerAuthenticationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+        ) from exc
+    except ProducerAuthorizationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+
+    try:
+        outcome = ingestion_service.ingest_event(
+            session,
+            payload,
+            producer_id=producer.producer_id,
+            producer_authenticated=producer.authenticated,
+        )
     except (IdempotencyConflictError, SequenceConflictError) as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

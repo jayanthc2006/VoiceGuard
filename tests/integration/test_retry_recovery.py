@@ -10,6 +10,12 @@ from voiceguard.db.models import CallEvent
 from voiceguard.domain import Decision, FailureKind, ProcessingStatus
 from voiceguard.main import create_app
 from voiceguard.policy import PermanentEvaluationError, TransientEvaluationError
+from voiceguard.security import (
+    PRODUCER_ID_HEADER,
+    PRODUCER_TOKEN_HEADER,
+    PRODUCER_VOICE_GATEWAY,
+    build_producer_headers,
+)
 from voiceguard.worker import AuditWorker, QueueClaimer
 
 
@@ -33,9 +39,18 @@ def _make_async_setup(
         retry_base_delay_seconds=retry_base_delay_seconds,
         retry_max_delay_seconds=retry_max_delay_seconds,
         retry_jitter_ratio=0.0,
+        voice_gateway_token="test-m22-vg-token",
+        identity_verifier_token="test-m22-id-token",
+        tool_runner_token="test-m22-tool-token",
     )
     app = create_app(settings=settings, init_schema=False, seed_default_policy=True)
-    client = TestClient(app)
+    client = TestClient(
+        app,
+        headers={
+            PRODUCER_ID_HEADER: PRODUCER_VOICE_GATEWAY,
+            PRODUCER_TOKEN_HEADER: "test-m22-vg-token",
+        },
+    )
     claimer = QueueClaimer(
         session_factory=app.state.session_factory,
         lease_seconds=30,
@@ -310,6 +325,13 @@ def test_async_worker_enforces_ctx_seq_003_and_ctx_seq_004(db_url: str) -> None:
                         "occurred_at": _ts(seq),
                         "payload": payload,
                     },
+                    headers=build_producer_headers(
+                        etype,
+                        payload,
+                        voice_gateway_token=client.app.state.settings.voice_gateway_token,
+                        identity_verifier_token=client.app.state.settings.identity_verifier_token,
+                        tool_runner_token=client.app.state.settings.tool_runner_token,
+                    ),
                 ).status_code
                 == 201
             )

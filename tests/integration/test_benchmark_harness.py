@@ -85,8 +85,12 @@ def _start_background_worker(
 def test_benchmark_runner_quick_smoke_end_to_end_async_worker(
     db_url: str,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Run M3.1 quick_smoke through BenchmarkRunner + ASGI app + real async AuditWorker."""
+    monkeypatch.setenv("VOICEGUARD_VOICE_GATEWAY_TOKEN", "test-bm-vg-token")
+    monkeypatch.setenv("VOICEGUARD_IDENTITY_VERIFIER_TOKEN", "test-bm-id-token")
+    monkeypatch.setenv("VOICEGUARD_TOOL_RUNNER_TOKEN", "test-bm-tool-token")
     settings = Settings(
         env="test",
         database_url=db_url,
@@ -95,6 +99,9 @@ def test_benchmark_runner_quick_smoke_end_to_end_async_worker(
         gap_timeout_seconds=1,
         worker_poll_interval_seconds=0.05,
         worker_heartbeat_stale_seconds=30,
+        voice_gateway_token="test-bm-vg-token",
+        identity_verifier_token="test-bm-id-token",
+        tool_runner_token="test-bm-tool-token",
     )
     app = create_app(settings=settings, init_schema=False, seed_default_policy=True)
     out_dir = tmp_path / "quick_smoke_out"
@@ -178,8 +185,10 @@ def test_benchmark_runner_quick_smoke_end_to_end_async_worker(
 def test_fault_harness_executes_retry_recovery_and_dead_letter(
     db_url: str,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify CANON-OP-RETRY-DLQ via FaultInjectingPolicyCoordinator + real M2.2 AuditWorker."""
+    monkeypatch.setenv("VOICEGUARD_VOICE_GATEWAY_TOKEN", "test-bm-fault-vg-token")
     settings = Settings(
         env="test",
         database_url=db_url,
@@ -191,6 +200,7 @@ def test_fault_harness_executes_retry_recovery_and_dead_letter(
         max_event_retries=3,
         worker_poll_interval_seconds=0.02,
         worker_heartbeat_stale_seconds=30,
+        voice_gateway_token="test-bm-fault-vg-token",
     )
     app = create_app(settings=settings, init_schema=False, seed_default_policy=True)
     fault_coordinator = FaultInjectingPolicyCoordinator(delegate=app.state.policy_coordinator)

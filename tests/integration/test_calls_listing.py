@@ -9,6 +9,11 @@ from sqlalchemy import event, select
 from voiceguard.config import Settings
 from voiceguard.db.models import CallSession
 from voiceguard.main import create_app
+from voiceguard.security import (
+    PRODUCER_ID_HEADER,
+    PRODUCER_TOKEN_HEADER,
+    PRODUCER_VOICE_GATEWAY,
+)
 
 
 def _make_client(tmp_path: Path) -> TestClient:
@@ -17,9 +22,16 @@ def _make_client(tmp_path: Path) -> TestClient:
         database_url=f"sqlite:///{db_path}",
         audit_mode="sync",
         fail_closed=True,
+        voice_gateway_token="test-calls-vg-token",
     )
     app = create_app(settings=settings, init_schema=True, seed_default_policy=True)
-    return TestClient(app)
+    return TestClient(
+        app,
+        headers={
+            PRODUCER_ID_HEADER: PRODUCER_VOICE_GATEWAY,
+            PRODUCER_TOKEN_HEADER: "test-calls-vg-token",
+        },
+    )
 
 
 def _post_event(

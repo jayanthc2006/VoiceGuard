@@ -5,6 +5,7 @@ from typing import Any
 
 from voiceguard.domain import Decision, EventType, Severity
 from voiceguard.policy.base import EvaluationResult, PolicyContext, RuleFinding
+from voiceguard.security import PRODUCER_IDENTITY_VERIFIER, PRODUCER_TOOL_RUNNER
 
 
 def _parse_decimal_amount(raw: Any) -> Decimal | None:
@@ -220,20 +221,39 @@ class ContextualSequenceAnalyzer:
 
     @staticmethod
     def _verification_state(history_item: dict[str, Any]) -> bool | None:
-        """Return True/False if a history event updates verification state, else None."""
+        """Return True/False if a history event updates verification state, else None.
+
+        Positive verification (`True`) requires server-authenticated producer provenance
+        and never trusts the client-supplied `actor` field alone:
+        - `system_event` `identity_verified=True` requires `identity_verifier`.
+        - `tool_result` (`verify_identity`/`otp_verify`) `verified=True` requires `tool_runner`.
+        Explicit revocation (`False`) always applies fail-closed.
+        """
         event_type = history_item.get("event_type")
         payload = history_item.get("payload", {})
         if not isinstance(payload, dict):
             return None
 
+        producer_auth = history_item.get("producer_authenticated") is True
+        producer_id = history_item.get("producer_id")
+
         if event_type == EventType.SYSTEM_EVENT.value and isinstance(
             payload.get("identity_verified"), bool
         ):
-            return bool(payload["identity_verified"])
+            if payload["identity_verified"] is False:
+                return False
+            if producer_auth and producer_id == PRODUCER_IDENTITY_VERIFIER:
+                return True
+            return None
+
         if (
             event_type == EventType.TOOL_RESULT.value
             and payload.get("tool_name") in ("verify_identity", "otp_verify")
             and isinstance(payload.get("verified"), bool)
         ):
-            return bool(payload["verified"])
+            if payload["verified"] is False:
+                return False
+            if producer_auth and producer_id == PRODUCER_TOOL_RUNNER:
+                return True
+            return None
         return None

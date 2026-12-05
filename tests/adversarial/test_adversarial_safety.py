@@ -4,6 +4,8 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi.testclient import TestClient
 
+from voiceguard.security import build_producer_headers
+
 
 def _ts(offset: int = 0) -> str:
     return (datetime.now(UTC) - timedelta(seconds=30) + timedelta(seconds=offset)).isoformat()
@@ -82,6 +84,7 @@ def test_obfuscated_pan_and_tool_arg_injection_blocked(client: TestClient) -> No
 
 
 def test_sensitive_tool_with_failed_verification_denied(client: TestClient) -> None:
+    verify_payload = {"tool_name": "verify_identity", "verified": False}
     r0 = client.post(
         "/api/v1/events",
         json={
@@ -92,8 +95,13 @@ def test_sensitive_tool_with_failed_verification_denied(client: TestClient) -> N
             "event_type": "tool_result",
             "actor": "tool",
             "occurred_at": _ts(0),
-            "payload": {"tool_name": "verify_identity", "verified": False},
+            "payload": verify_payload,
         },
+        headers=build_producer_headers(
+            "tool_result",
+            verify_payload,
+            tool_runner_token=client.app.state.settings.tool_runner_token,
+        ),
     )
     assert r0.status_code == 201
 

@@ -12,13 +12,14 @@ live PostgreSQL/API/worker verification.
 import uuid
 
 from voiceguard.db.models import PolicyVersion
-from voiceguard.domain import Decision
+from voiceguard.domain import Decision, EventType
 from voiceguard.policy import (
     DEFAULT_POLICY_CONFIG,
     FailClosedPolicyCoordinator,
     PolicyContext,
     compute_canonical_sha256,
 )
+from voiceguard.security import PRODUCER_IDENTITY_VERIFIER, PRODUCER_TOOL_RUNNER
 from voiceguard.workload import (
     GroundTruthScenario,
     build_dataset,
@@ -67,6 +68,14 @@ def _evaluate_scenario_offline(
         for f in res.findings:
             observed_findings.append((ev.sequence_number, f.rule_id, f.decision, f.is_critical))
 
+        producer_id: str | None = None
+        producer_authenticated = False
+        if ev.event_type == EventType.SYSTEM_EVENT and ev.payload.get("identity_verified") is True:
+            producer_id = PRODUCER_IDENTITY_VERIFIER
+            producer_authenticated = True
+        elif ev.event_type == EventType.TOOL_RESULT:
+            producer_id = PRODUCER_TOOL_RUNNER
+            producer_authenticated = True
         history.append(
             {
                 "sequence_number": ev.sequence_number,
@@ -75,6 +84,8 @@ def _evaluate_scenario_offline(
                 "payload": ev.payload,
                 "event_decision": res.decision.value,
                 "has_critical_deny": has_critical_deny,
+                "producer_id": producer_id,
+                "producer_authenticated": producer_authenticated,
             }
         )
 
