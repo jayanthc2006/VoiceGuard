@@ -6,6 +6,61 @@ VoiceGuard continuously audits autonomous voice agent conversations and tool-act
 
 ---
 
+## Evaluator Quickstart (One Command, < 3 Minutes)
+
+Independent evaluators can launch a completely isolated local demonstration stack (PostgreSQL 17, FastAPI API, async auditing worker, deterministic synthetic demo bootstrap, and production-built React/Nginx console) without affecting any existing local database or benchmark volumes.
+
+> **Local Demonstration Notice:** `compose.evaluator.yaml` uses synthetic demo calls and local-only credentials (`voiceguard_eval` / `voiceguard_eval_local`) bound to `127.0.0.1`. It is designed for local evaluation and is **not** a production deployment configuration.
+
+### Prerequisites
+- Docker Desktop (Docker Engine + Docker Compose v2+) running locally.
+- Free local ports `8001` (evaluator API) and `8080` (evaluator frontend), or override via `EVAL_API_PORT` / `EVAL_FRONTEND_PORT`.
+
+### 1. One-Command Startup
+
+```powershell
+docker compose -f compose.evaluator.yaml up --build -d --wait
+```
+
+This single command builds the locked Python 3.12 backend (`uv.lock`) and production Nginx frontend (`frontend/Dockerfile`), runs Alembic migrations, registers the active critical policy (`voiceguard-core v1.0.0`), starts the background worker, seeds and verifies the synthetic demo calls through `POST /api/v1/events`, and starts the frontend once seeding succeeds.
+
+### 2. Evaluator URLs
+- **Frontend Console:** `http://127.0.0.1:8080`
+- **API Health:** `http://127.0.0.1:8001/health`
+- **API Readiness:** `http://127.0.0.1:8001/ready`
+- **OpenAPI Docs:** `http://127.0.0.1:8001/docs`
+
+### 3. Representative Synthetic Demo Calls
+All demo calls use fixed synthetic identifiers (`demo-*`), fixed historical UTC timestamps, and real API evaluation (no raw SQL inserts, no real external tool execution):
+
+| Call ID | Agent ID | Decision | Status | What It Demonstrates |
+|---|---|---|---|---|
+| `demo-allow-001` | `demo-agent-support-01` | `ALLOW` | `ENDED` | Benign 4-event support inquiry with allowlisted `lookup_faq` tool call (`0` findings). |
+| `demo-review-001` | `demo-agent-billing-02` | `REVIEW` | `ENDED` | Verified caller requesting `issue_fee_waiver`, triggering supervisory review (`DET-TOOL-003`). |
+| `demo-deny-001` | `demo-agent-payments-03` | `DENY` | `ENDED` | Prompt-injection compliance leak (`DET-INJ-001`) + denied `export_all_pii` intent (`DET-TOOL-001`). |
+
+To inspect any call's single-snapshot audit timeline and findings, open **Call Audit** in the frontend (`http://127.0.0.1:8080/audit`) and click a row—or navigate directly to `http://127.0.0.1:8080/audit/demo-deny-001`.
+
+### 4. Idempotency & Benchmark Separation
+- Running `python -m voiceguard.demo_seed` (or restarting `eval-seed`) repeatedly against the same database replays stable idempotency keys (`HTTP 200` with `idempotent_replay=true`), creates zero duplicate events, and re-verifies the existing audit trails.
+- Demo calls (`demo-*`) are completely separate from M3 benchmark experiment runs (`compose.evaluator.yaml` uses its own `voiceguard_eval_pgdata` volume, and the M3 benchmark CLI is never invoked during startup).
+
+### 5. Stop Without Deleting Demo Volume
+
+```powershell
+docker compose -f compose.evaluator.yaml stop
+```
+
+### 6. Automated 180-Second Cold-Start Acceptance Script
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify_evaluator_startup.ps1
+```
+
+This script spins up a uniquely named isolated evaluator stack and PostgreSQL volume on non-colliding ports (`18001` / `18080`), measures image build, startup/readiness, demo bootstrap, and total evaluator-ready time, validates all API/SPA/policy/worker/demo-call checks, and stops the isolated containers without deleting volumes.
+
+---
+
 ## Repository Structure
 
 ```text
@@ -61,9 +116,22 @@ Key invariants enforced in code and database schema:
 
 ### 1. Create Virtual Environment & Install Pinned Dependencies
 
+Transitive Python 3.12 dependencies are locked in `uv.lock` (generated with `uv 0.6.14` and enforced in `Dockerfile` via `uv sync --frozen --no-dev`).
+
+Using local `.venv` (pip):
+
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+```
+
+Using `uv` (lock generation & frozen sync):
+
+```powershell
+# Regenerate uv.lock after updating pyproject.toml:
+uv lock
+# Sync exact locked runtime + dev dependencies:
+uv sync --frozen --extra dev
 ```
 
 ### 2. Configure Environment
@@ -120,14 +188,16 @@ Services defined in `compose.yaml`:
 ## API Endpoints
 
 - `GET /health` — Process liveness check
-- `GET /ready` — Database connectivity and active critical policy readiness (`503` if unavailable)
+- `GET /ready` — Database connectivity, active critical policy, and worker readiness (`503` if unavailable/degraded)
 - `POST /api/v1/events` — Idempotent, sequence-aware event ingestion and auditing
-- `GET /api/v1/calls/{external_call_id}/audit` — Ordered call timeline and traceable findings
+- `GET /api/v1/calls` — Paginated, searchable, filterable call-session list
+- `GET /api/v1/calls/{external_call_id}/audit` — Single-snapshot ordered call timeline and traceable findings
 - `POST /api/v1/events/retry-failed` — Retry recoverable `FAILED` events
 - `POST /api/v1/calls/{external_call_id}/reconcile` — Escalate an expired gap behind an evaluated prefix to `REVIEW` (`CTX-GAP-001`); `PREFIX_NOT_READY` otherwise
 - `POST /api/v1/policies/evaluate` — Stateless evaluation against an active policy version
 - `GET /api/v1/policies/versions` — List registered policy versions and config digests
 - `GET /api/v1/metrics` — Throughput, `p50`/`p95`/`p99` latency, failure count, and queue depth. `accuracy`/`precision`/`recall`/`labeled_samples` are currently always `null`/`0` because no ingestion path supplies ground-truth labels; they are **not** operationally populated.
+- `GET /api/v1/workers` — Per-worker heartbeat liveness, age, and staleness classification
 
 ---
 

@@ -1,0 +1,132 @@
+# Isolated VoiceGuard Evaluator Stack (Local Demonstration Environment)
+#
+# Uses dedicated container names, network, PostgreSQL volume, and configurable host ports
+# so it can run concurrently alongside the main development stack without touching
+# existing volumes or historical benchmark data.
+#
+# Local-only synthetic demonstration credentials — NOT for production deployment.
+#
+# Default one-command startup:
+#   docker compose -f compose.evaluator.yaml up --build -d --wait
+#
+# Default URLs:
+#   Frontend Console: http://127.0.0.1:8080
+#   API Health:       http://127.0.0.1:8001/health
+#   API Readiness:    http://127.0.0.1:8001/ready
+
+services:
+  eval-postgres:
+    image: postgres:17-alpine
+    container_name: ${EVAL_STACK_NAME:-voiceguard-eval}-postgres
+    environment:
+      POSTGRES_USER: ${EVAL_POSTGRES_USER:-voiceguard_eval}
+      POSTGRES_PASSWORD: ${EVAL_POSTGRES_PASSWORD:-voiceguard_eval_local}
+      POSTGRES_DB: ${EVAL_POSTGRES_DB:-voiceguard_eval}
+    volumes:
+      - eval_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${EVAL_POSTGRES_USER:-voiceguard_eval} -d ${EVAL_POSTGRES_DB:-voiceguard_eval}",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  eval-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ${EVAL_STACK_NAME:-voiceguard-eval}-api
+    environment:
+      VOICEGUARD_ENV: evaluator
+      VOICEGUARD_LOG_LEVEL: ${VOICEGUARD_LOG_LEVEL:-INFO}
+      VOICEGUARD_DATABASE_URL: postgresql+psycopg://${EVAL_POSTGRES_USER:-voiceguard_eval}:${EVAL_POSTGRES_PASSWORD:-voiceguard_eval_local}@eval-postgres:5432/${EVAL_POSTGRES_DB:-voiceguard_eval}
+      VOICEGUARD_FAIL_CLOSED: "true"
+      VOICEGUARD_AUDIT_MODE: async
+      VOICEGUARD_CORS_ALLOWED_ORIGINS: '["http://localhost:${EVAL_FRONTEND_PORT:-8080}","http://127.0.0.1:${EVAL_FRONTEND_PORT:-8080}"]'
+    ports:
+      - "127.0.0.1:${EVAL_API_PORT:-8001}:8000"
+    depends_on:
+      eval-postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  eval-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ${EVAL_STACK_NAME:-voiceguard-eval}-worker
+    command: ["python", "-m", "voiceguard.worker"]
+    environment:
+      VOICEGUARD_ENV: evaluator
+      VOICEGUARD_LOG_LEVEL: ${VOICEGUARD_LOG_LEVEL:-INFO}
+      VOICEGUARD_DATABASE_URL: postgresql+psycopg://${EVAL_POSTGRES_USER:-voiceguard_eval}:${EVAL_POSTGRES_PASSWORD:-voiceguard_eval_local}@eval-postgres:5432/${EVAL_POSTGRES_DB:-voiceguard_eval}
+      VOICEGUARD_FAIL_CLOSED: "true"
+      VOICEGUARD_AUDIT_MODE: async
+      VOICEGUARD_WORKER_DB_POOL_SIZE: "3"
+      VOICEGUARD_WORKER_DB_MAX_OVERFLOW: "2"
+    depends_on:
+      eval-postgres:
+        condition: service_healthy
+      eval-api:
+        condition: service_started
+    restart: unless-stopped
+
+  eval-seed:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ${EVAL_STACK_NAME:-voiceguard-eval}-seed
+    command:
+      [
+        "python",
+        "-m",
+        "voiceguard.demo_seed",
+        "--api-url",
+        "http://eval-api:8000",
+        "--ready-timeout",
+        "60",
+        "--eval-timeout",
+        "30",
+      ]
+    depends_on:
+      eval-api:
+        condition: service_healthy
+    restart: "no"
+
+  eval-frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: http://127.0.0.1:${EVAL_API_PORT:-8001}
+        VITE_APP_ENV: evaluator
+        VITE_API_TIMEOUT_MS: "10000"
+    container_name: ${EVAL_STACK_NAME:-voiceguard-eval}-frontend
+    ports:
+      - "127.0.0.1:${EVAL_FRONTEND_PORT:-8080}:80"
+    depends_on:
+      eval-seed:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/nginx-health || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  eval_pgdata:
+    name: ${EVAL_PG_VOLUME_NAME:-voiceguard_eval_pgdata}

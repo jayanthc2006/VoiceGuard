@@ -764,9 +764,11 @@ def test_postgres_claim_query_plan_avoids_call_sessions_seq_scan_and_sort(
             compile_kwargs={"literal_binds": True},
         )
         with engine.connect() as conn:
-            # Force index-eligibility check even on an empty/tiny disposable *_test database
-            # where PostgreSQL would otherwise pick Seq Scan for a 0-row table.
+            # Discourage both sequential scans and explicit sorting locally so this EXPLAIN
+            # check verifies that the intended index-ordered claim plans are available even
+            # on an empty or tiny disposable *_test database.
             conn.execute(text("SET LOCAL enable_seqscan = off"))
+            conn.execute(text("SET LOCAL enable_sort = off"))
             plan_text = "\n".join(
                 row[0] for row in conn.execute(text(f"EXPLAIN {compiled}")).all()
             )
