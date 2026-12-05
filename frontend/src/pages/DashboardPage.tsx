@@ -10,6 +10,7 @@ import {
   ErrorState,
   LoadingState,
 } from "../components/ui/FeedbackStates";
+import { InfoTooltip } from "../components/ui/InfoTooltip";
 import { PageContainer } from "../components/ui/PageContainer";
 import { StatusBadge } from "../components/ui/StatusBadge";
 import { useAppRuntime } from "../context/runtimeContext";
@@ -146,7 +147,13 @@ export function DashboardPage() {
                   : "vg-kpi-card--success"
               }`}
             >
-              <span className="vg-kpi-label">Pending Queue Depth</span>
+              <span className="vg-kpi-label vg-kpi-label--with-tip">
+                <span>Pending Queue Depth</span>
+                <InfoTooltip
+                  label="About pending queue depth"
+                  text="Some pending events may be waiting for earlier sequence numbers to be evaluated before they become eligible for processing."
+                />
+              </span>
               <span className="vg-kpi-value">
                 {formatCount(query.data.metrics.pending_queue_depth)}
               </span>
@@ -183,6 +190,11 @@ export function DashboardPage() {
               <span className="vg-kpi-sub">{throughputDisplay.secondary}</span>
             </div>
           </div>
+
+          <p className="vg-inline-note">
+            Aggregates persisted call sessions, including synthetic
+            demonstration and benchmark traffic where present.
+          </p>
 
           <div className="vg-grid-2">
             <Card
@@ -223,6 +235,7 @@ export function DashboardPage() {
                 emptyLabel="No events ingested yet."
                 unitSingular="event"
                 unitPlural="events"
+                fixedPercentDecimals={2}
                 segments={[
                   {
                     label: "EVALUATED",

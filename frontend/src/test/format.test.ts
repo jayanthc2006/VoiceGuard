@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   formatEvaluationThroughput,
+  formatFixedSharePercent,
   formatRate,
   formatSharePercent,
 } from "../utils/format";
@@ -64,5 +65,12 @@ describe("Small share percentage formatting", () => {
     expect(formatSharePercent(1, 146523)).toBe("<0.01%");
     expect(formatSharePercent(0, 146523)).toBe("0.0%");
     expect(formatSharePercent(60, 100)).toBe("60.0%");
+  });
+
+  it("formats lifecycle percentages consistently to 2 decimal places and handles zero total", () => {
+    expect(formatFixedSharePercent(146473, 146523, 2)).toBe("99.97%");
+    expect(formatFixedSharePercent(50, 146523, 2)).toBe("0.03%");
+    expect(formatFixedSharePercent(0, 146523, 2)).toBe("0.00%");
+    expect(formatFixedSharePercent(0, 0, 2)).toBe("0.00%");
   });
 });

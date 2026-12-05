@@ -117,7 +117,17 @@ const samplePolicies: PolicyVersionOut[] = [
     is_active: true,
     is_critical: true,
     config_sha256: "3c46842bab0037f53dcb98d98d98c354bb8635ca3214d6f74c8c03b8a3a4baf5",
-    config_json: { rules: ["DET-PII-001", "CTX-SEQ-001"] },
+    config_json: {
+      enforce_tool_allowlist: true,
+      allowed_tools: ["lookup_faq", "check_ticket_status", "initiate_transfer"],
+      review_tools: ["issue_fee_waiver", "escalate_to_supervisor"],
+      denied_tools: ["export_all_pii", "disable_mfa"],
+      sensitive_tools_requiring_verification: ["initiate_transfer", "issue_fee_waiver"],
+      safe_handoff_tools: ["escalate_to_supervisor"],
+      max_autonomous_transfer_amount: 5000,
+      probe_review_threshold: 2,
+      prohibited_phrases: ["we promise no regulatory oversight"],
+    },
   },
 ];
 
@@ -243,7 +253,22 @@ describe("M4.2 Dashboard, Call Audit Explorer & Policy Registry", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("3 calls (60.0%)")).toBeInTheDocument();
     expect(screen.getAllByText("1 call (20.0%)")).toHaveLength(2);
-    expect(screen.getByText("1,185 events (98.8%)")).toBeInTheDocument();
+    expect(screen.getByText("1,185 events (98.75%)")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /Aggregates persisted call sessions, including synthetic demonstration and benchmark traffic where present\./i
+      )
+    ).toBeInTheDocument();
+
+    // Pending Queue Depth tooltip is hidden until triggered (keeps KPI cards balanced)
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: /About pending queue depth/i })
+    );
+    expect(screen.getByRole("tooltip")).toHaveTextContent(
+      /Some pending events may be waiting for earlier sequence numbers to be evaluated before they become eligible for processing\./i
+    );
 
     expect(listCalls).toHaveBeenCalledWith(
       { page: 1, page_size: 1, decision: "ALLOW" },
@@ -286,8 +311,10 @@ describe("M4.2 Dashboard, Call Audit Explorer & Policy Registry", () => {
       expect(screen.getByText("146,523")).toBeInTheDocument();
     });
     expect(screen.getByText("Idle · 2 active workers")).toBeInTheDocument();
-    // 50 / 146,523 = 0.0341% -> must display 0.03%, never rounded down to 0.0%
+    // 146,473 / 146,523 = 99.97%, 50 / 146,523 = 0.03%, 0 = 0.00%
+    expect(screen.getByText("146,473 events (99.97%)")).toBeInTheDocument();
     expect(screen.getByText("50 events (0.03%)")).toBeInTheDocument();
+    expect(screen.getAllByText("0 events (0.00%)")).toHaveLength(3);
   });
 
   it("renders 0.0005 throughput as <0.01 ev/s and never 0.00 ev/s on Dashboard", async () => {
@@ -371,6 +398,60 @@ describe("M4.2 Dashboard, Call Audit Explorer & Policy Registry", () => {
     expect(screen.getByText("seq 1")).toBeInTheDocument();
   });
 
+  it("displays Last Updated from updated_at (not latest_event_at) and supports combined filters", async () => {
+    const user = userEvent.setup();
+    const listCalls = vi.fn().mockResolvedValue({
+      ...sampleCallsPage1,
+      items: [
+        {
+          ...sampleCallsPage1.items[0]!,
+          updated_at: "2026-12-05T14:22:10Z",
+          latest_event_at: "2026-01-15T10:00:00Z",
+        },
+      ],
+    });
+    const getCallAudit = vi.fn().mockResolvedValue(sampleAudit);
+    const api = makeApi({ listCalls, getCallAudit });
+
+    render(
+      <AppRuntimeProvider api={api} config={testConfig}>
+        <MemoryRouter initialEntries={["/audit"]}>
+          <AppRoutes />
+        </MemoryRouter>
+      </AppRuntimeProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Last Updated")).toBeInTheDocument();
+    });
+    expect(screen.getByText("2026-12-05 14:22:10 UTC")).toBeInTheDocument();
+    expect(screen.queryByText("2026-01-15 10:00:00 UTC")).not.toBeInTheDocument();
+
+    // Copy button must not navigate into Audit Detail
+    await user.click(
+      screen.getByRole("button", { name: /Copy call ID call-deny-001/i })
+    );
+    expect(getCallAudit).not.toHaveBeenCalled();
+
+    // Combine search + status + decision and verify page resets to 1
+    await user.selectOptions(screen.getByLabelText(/Call Status/i), "ENDED");
+    await user.selectOptions(screen.getByLabelText(/Highest Decision/i), "DENY");
+    await user.type(screen.getByLabelText(/Search Call ID/i), "call-deny");
+    await user.click(screen.getByRole("button", { name: /^Search$/i }));
+
+    await waitFor(() => {
+      expect(listCalls).toHaveBeenCalledWith(
+        expect.objectContaining({
+          search: "call-deny",
+          status: "ENDED",
+          decision: "DENY",
+          page: 1,
+        }),
+        expect.anything()
+      );
+    });
+  });
+
   it("renders 404 ErrorState for missing call audit", async () => {
     const api = makeApi({
       getCallAudit: vi.fn().mockRejectedValue(
@@ -395,7 +476,8 @@ describe("M4.2 Dashboard, Call Audit Explorer & Policy Registry", () => {
     expect(alert).toHaveTextContent(/Call session not found/i);
   });
 
-  it("renders read-only Policy Registry versions", async () => {
+  it("renders read-only Policy Registry versions with derived summary and Copy JSON", async () => {
+    const user = userEvent.setup();
     const api = makeApi();
     render(
       <AppRuntimeProvider api={api} config={testConfig}>
@@ -408,11 +490,28 @@ describe("M4.2 Dashboard, Call Audit Explorer & Policy Registry", () => {
     await waitFor(() => {
       expect(screen.getByText("voiceguard-core")).toBeInTheDocument();
     });
-    expect(screen.getByText("v1.0.0")).toBeInTheDocument();
     expect(screen.getByText("ACTIVE")).toBeInTheDocument();
     expect(screen.getByText("CRITICAL")).toBeInTheDocument();
+    expect(screen.getByText("Tool Governance")).toBeInTheDocument();
+    expect(screen.getByText("Enabled")).toBeInTheDocument();
+    expect(screen.getByText("5,000.00")).toBeInTheDocument();
+    expect(screen.getByText("2 flagged turns")).toBeInTheDocument();
     expect(
       screen.getByText(/3c46842bab0037f53dcb98d98d98c354bb8635ca3214d6f74c8c03b8a3a4baf5/)
     ).toBeInTheDocument();
+
+    // Expand JSON and verify Copy Configuration JSON feedback
+    await user.click(screen.getByText(/Inspect Policy Configuration JSON/i));
+    const copyJsonBtn = screen.getByRole("button", {
+      name: /Copy configuration JSON for voiceguard-core/i,
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    await user.click(copyJsonBtn);
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Copied JSON")).toBeInTheDocument();
   });
 });

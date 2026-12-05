@@ -146,13 +146,15 @@ describe("M4.3 Operational Monitoring Page", () => {
     expect(screen.getByText("1m 5s")).toBeInTheDocument();
     expect(screen.getByText("DB pool timeout")).toBeInTheDocument();
     expect(screen.getByText("44.50 ev/s")).toBeInTheDocument();
-    expect(screen.getByText("480 events (96.0%)")).toBeInTheDocument();
+    expect(screen.getByText("480 events (96.00%)")).toBeInTheDocument();
 
     // Stale worker alert banner distinguishes stale records from currently healthy workers
     const alert = screen.getByRole("alert");
     expect(alert).toHaveTextContent(
-      /1 stale RUNNING record detected\. The 1 currently active worker is healthy\./i
+      /1 worker record has a stale heartbeat\. The 1 currently active worker is healthy\./i
     );
+    expect(screen.getByText(/Raw Status:/i)).toBeInTheDocument();
+    expect(screen.getByText(/Derived Health:/i)).toBeInTheDocument();
 
     // Stopped historical records are preserved in a collapsible section
     expect(screen.getByText(/Stopped Historical Workers \(1\)/i)).toBeInTheDocument();

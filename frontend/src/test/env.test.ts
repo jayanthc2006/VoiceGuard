@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { loadFrontendConfig } from "../config/env";
+import { formatEnvironmentBadge, loadFrontendConfig } from "../config/env";
 
 describe("loadFrontendConfig", () => {
   it("uses safe defaults when env vars are omitted", () => {
@@ -33,5 +33,18 @@ describe("loadFrontendConfig", () => {
     expect(() =>
       loadFrontendConfig({ VITE_API_TIMEOUT_MS: "999999" })
     ).toThrow(/Invalid VITE_API_TIMEOUT_MS/);
+  });
+
+  it("maps environment configurations to expected display badges and handles unknown/empty safely", () => {
+    expect(formatEnvironmentBadge("development")).toBe("DEVELOPMENT");
+    expect(formatEnvironmentBadge("demo")).toBe("EVALUATOR DEMO");
+    expect(formatEnvironmentBadge("staging")).toBe("STAGING");
+    expect(formatEnvironmentBadge("production")).toBe("PRODUCTION");
+
+    expect(loadFrontendConfig({ VITE_APP_ENV: "demo" }).appEnv).toBe("demo");
+    expect(loadFrontendConfig({ VITE_APP_ENV: "" }).appEnv).toBe("development");
+    expect(loadFrontendConfig({ VITE_APP_ENV: "unexpected-env" }).appEnv).toBe(
+      "development"
+    );
   });
 });

@@ -108,6 +108,19 @@ describe("VoiceGuard Application Shell, Navigation & Product Polish", () => {
     expect(screen.queryByText(/API: http:\/\/127\.0\.0\.1:8000/i)).not.toBeInTheDocument();
   });
 
+  it("renders EVALUATOR DEMO environment badge when appEnv is demo", async () => {
+    const api = createMockApi();
+    render(
+      <AppRuntimeProvider api={api} config={{ ...testConfig, appEnv: "demo" }}>
+        <MemoryRouter initialEntries={["/"]}>
+          <AppRoutes />
+        </MemoryRouter>
+      </AppRuntimeProvider>
+    );
+
+    expect(screen.getByText("EVALUATOR DEMO")).toBeInTheDocument();
+  });
+
   it("renders System Status at /system with connectivity diagnostics and retry recovery", async () => {
     const user = userEvent.setup();
     const getHealth = vi
@@ -147,7 +160,119 @@ describe("VoiceGuard Application Shell, Navigation & Product Polish", () => {
       expect(screen.getByText("VoiceGuard v0.1.0")).toBeInTheDocument();
     });
     expect(screen.getByText("Technical Details")).toBeInTheDocument();
+    expect(screen.getByRole("note")).toHaveTextContent(
+      /Authentication and RBAC are not configured on this API\. Do not expose this environment to untrusted networks\./i
+    );
     expect(getHealth).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps System Status mounted without flicker during delayed connectivity checks and preserves snapshot on error", async () => {
+    const user = userEvent.setup();
+    let resolveHealth!: (value: { status: string; service: string; version: string }) => void;
+    let resolveReady!: (value: Awaited<ReturnType<VoiceGuardApiClient["getReady"]>>) => void;
+
+    const getHealth = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "ok", service: "VoiceGuard", version: "0.1.0" })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveHealth = resolve;
+          })
+      )
+      .mockRejectedValueOnce(
+        new ApiError({
+          kind: "NETWORK",
+          path: "/health",
+          message: "Temporary disconnect",
+        })
+      );
+
+    const getReady = vi
+      .fn()
+      .mockResolvedValueOnce({
+        httpStatus: 200,
+        isReady: true,
+        payload: {
+          status: "ready",
+          database_ready: true,
+          critical_policy_ready: true,
+          active_policy_version: "v1.0.0",
+          audit_mode: "async",
+          worker_ready: true,
+          active_workers: 2,
+        },
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveReady = resolve;
+          })
+      )
+      .mockRejectedValueOnce(
+        new ApiError({
+          kind: "NETWORK",
+          path: "/ready",
+          message: "Temporary disconnect",
+        })
+      );
+
+    const api = createMockApi({ getHealth, getReady });
+    render(
+      <AppRuntimeProvider api={api} config={testConfig}>
+        <MemoryRouter initialEntries={["/system"]}>
+          <AppRoutes />
+        </MemoryRouter>
+      </AppRuntimeProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("VoiceGuard v0.1.0")).toBeInTheDocument();
+    });
+
+    const checkBtn = screen.getByRole("button", { name: /Check Connectivity/i });
+    await user.click(checkBtn);
+
+    // Existing readiness card content must remain visible while checking (no blanking/flicker)
+    expect(screen.getByText("VoiceGuard v0.1.0")).toBeInTheDocument();
+    expect(screen.getByText("Connected")).toBeInTheDocument();
+    expect(screen.queryByText(/Checking VoiceGuard API readiness/i)).not.toBeInTheDocument();
+
+    const checkingBtn = screen.getByRole("button", { name: /Checking\.\.\./i });
+    expect(checkingBtn).toBeDisabled();
+
+    // Repeated clicks while in flight must not dispatch overlapping requests
+    await user.click(checkingBtn);
+    expect(getHealth).toHaveBeenCalledTimes(2);
+    expect(getReady).toHaveBeenCalledTimes(2);
+
+    // Resolve delayed check with updated active_workers = 3
+    resolveHealth({ status: "ok", service: "VoiceGuard", version: "0.1.0" });
+    resolveReady({
+      httpStatus: 200,
+      isReady: true,
+      payload: {
+        status: "ready",
+        database_ready: true,
+        critical_policy_ready: true,
+        active_policy_version: "v1.0.0",
+        audit_mode: "async",
+        worker_ready: true,
+        active_workers: 3,
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("3")).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /Check Connectivity/i })).toBeEnabled();
+
+    // Subsequent failure shows inline alert while keeping last good snapshot mounted
+    await user.click(screen.getByRole("button", { name: /Check Connectivity/i }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/Temporary disconnect/i);
+    expect(screen.getByText("VoiceGuard v0.1.0")).toBeInTheDocument();
+    expect(screen.getByText("Connected")).toBeInTheDocument();
   });
 
   it("navigates across primary and secondary console routes cleanly", async () => {

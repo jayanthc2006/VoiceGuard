@@ -124,3 +124,19 @@ export function formatSharePercent(count: number, total: number): string {
   }
   return `${pct.toFixed(1)}%`;
 }
+
+/**
+ * Format a share percentage with consistent fixed decimal places (default 2)
+ * so lifecycle rows (e.g. 99.97% + 0.03% + 0.00%) remain mutually consistent.
+ */
+export function formatFixedSharePercent(
+  count: number,
+  total: number,
+  decimals = 2
+): string {
+  if (total <= 0 || count <= 0 || !Number.isFinite(count) || !Number.isFinite(total)) {
+    return `${(0).toFixed(decimals)}%`;
+  }
+  const pct = Math.min(100, (count / total) * 100);
+  return `${pct.toFixed(decimals)}%`;
+}

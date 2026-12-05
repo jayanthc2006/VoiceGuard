@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Menu, Shield, X } from "lucide-react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
+import { formatEnvironmentBadge } from "../../config/env";
 import { useAppRuntime } from "../../context/runtimeContext";
 import {
   findNavItem,
@@ -189,14 +190,12 @@ export function AppShell() {
           </div>
 
           <div className="vg-header-right">
-            {config.appEnv !== "production" && (
-              <span
-                className="vg-env-chip"
-                title={`Runtime environment: ${config.appEnv}`}
-              >
-                {config.appEnv.toUpperCase()}
-              </span>
-            )}
+            <span
+              className={`vg-env-chip vg-env-chip--${config.appEnv}`}
+              title={`Runtime environment: ${config.appEnv}`}
+            >
+              {formatEnvironmentBadge(config.appEnv)}
+            </span>
           </div>
         </header>
 
