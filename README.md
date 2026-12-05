@@ -65,29 +65,58 @@ This script spins up a uniquely named isolated evaluator stack and PostgreSQL vo
 
 ```text
 VoiceGuard/
+├── .dockerignore
+├── .env.example
+├── .gitignore
 ├── README.md
 ├── SUBMISSION.md
 ├── Dockerfile
 ├── compose.yaml
+├── compose.evaluator.yaml
 ├── pyproject.toml
+├── uv.lock
 ├── alembic.ini
 ├── alembic/
 │   ├── env.py
 │   ├── script.py.mako
-│   └── versions/
-│       └── 0001_initial_schema.py
+│   └── versions/                 # 0001–0005 schema migrations
 ├── docs/
-│   └── architecture.md
+│   ├── architecture.md
+│   ├── benchmark_harness.md
+│   ├── performance_analysis.md
+│   └── workload_model.md
+├── frontend/
+│   ├── Dockerfile
+│   ├── package.json
+│   ├── package-lock.json
+│   └── src/
+│       ├── api/
+│       ├── components/
+│       ├── context/
+│       ├── hooks/
+│       ├── pages/
+│       ├── styles/
+│       ├── test/
+│       ├── types/
+│       └── utils/
+├── scripts/
+│   ├── collect_m3_3_telemetry.ps1
+│   └── verify_evaluator_startup.ps1
 ├── src/
 │   └── voiceguard/
-│       ├── config.py
-│       ├── domain.py
-│       ├── main.py
 │       ├── api/
+│       ├── benchmark/
 │       ├── db/
 │       ├── policy/
 │       ├── schemas/
-│       └── services/
+│       ├── services/
+│       ├── worker/
+│       ├── workload/
+│       ├── config.py
+│       ├── demo_seed.py
+│       ├── domain.py
+│       ├── main.py
+│       └── security.py
 └── tests/
     ├── unit/
     ├── integration/

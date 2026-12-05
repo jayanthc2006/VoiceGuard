@@ -11,9 +11,9 @@ Autonomous voice agents in customer-support and financial workflows risk PII/PCI
 
 ## 2. Solution Approach with Use Case
 
-VoiceGuard audits normalized voice-agent events (`user_utterance`, `agent_utterance`, `tool_call`, `system_event`, `call_ended`) against versioned policies. `POST /api/v1/events` performs synchronous critical checks, persists events in PostgreSQL for ordered asynchronous evaluation, records `AuditFinding`/`AuditRun`, and exposes results through the audit API and console.
+**User flow:** Authenticated producers send normalized events to `POST /api/v1/events`. Ingestion validates provenance, schema, timestamps, ordering and idempotency, persists events in PostgreSQL and performs synchronous fail-closed critical checks. Lease-based workers apply deterministic and contextual policies in per-call order and persist findings; operators inspect timelines, results and worker health in the React console.
 
-The evaluator seeds three deterministic, idempotent synthetic calls without executing external tools: `demo-allow-001` (`ALLOW`), `demo-review-001` (`REVIEW`, `DET-TOOL-003`), and `demo-deny-001` (`DENY`, including `DET-INJ-002` and `CTX-SEQ-004`).
+**Trade-offs:** Synchronous critical checks provide immediate safety boundaries; asynchronous contextual analysis keeps ingestion responsive. PostgreSQL locks, leases and idempotency favor durable ordering and recovery over minimum latency. Synthetic `ALLOW`, `REVIEW` and `DENY` examples demonstrate outcomes without executing external tools.
 
 ## 3. User Interface Design
 
