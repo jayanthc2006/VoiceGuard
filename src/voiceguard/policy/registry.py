@@ -15,6 +15,11 @@ from voiceguard.policy.base import EvaluationResult, PolicyContext, PolicyEvalua
 from voiceguard.policy.contextual import ContextualSequenceAnalyzer
 from voiceguard.policy.deterministic import DeterministicPolicyEngine
 from voiceguard.policy.errors import PermanentEvaluationError, TransientEvaluationError
+from voiceguard.policy.validation import (
+    PolicyConfigValidationError,
+    invalid_policy_config_result,
+    validate_policy_config,
+)
 
 DEFAULT_POLICY_CONFIG: dict[str, Any] = {
     "enforce_tool_allowlist": True,
@@ -61,6 +66,7 @@ def compute_canonical_sha256(data: dict[str, Any]) -> str:
 
 def ensure_default_policy_version(session: Session, settings: Settings) -> PolicyVersion:
     """Ensure the configured default active policy version exists in persistence."""
+    validate_policy_config(DEFAULT_POLICY_CONFIG)
     existing = session.scalar(
         select(PolicyVersion).where(
             PolicyVersion.policy_name == settings.default_policy_name,
@@ -144,6 +150,11 @@ class FailClosedPolicyCoordinator:
             return self._fail_closed_result(
                 reason="No active critical policy version is available for evaluation."
             )
+
+        try:
+            validate_policy_config(policy.config_json)
+        except PolicyConfigValidationError as exc:
+            return invalid_policy_config_result(exc)
 
         findings: list[RuleFinding] = []
         decision = Decision.ALLOW

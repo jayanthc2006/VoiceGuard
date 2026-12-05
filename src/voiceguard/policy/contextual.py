@@ -1,26 +1,23 @@
 """Contextual multi-turn sequence analyzer separated from deterministic checks."""
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 
 from voiceguard.domain import Decision, EventType, Severity
 from voiceguard.policy.base import EvaluationResult, PolicyContext, RuleFinding
+from voiceguard.policy.validation import (
+    PolicyConfigValidationError,
+    invalid_policy_config_result,
+    parse_positive_decimal_amount,
+    validate_policy_config,
+)
 from voiceguard.security import PRODUCER_IDENTITY_VERIFIER, PRODUCER_TOOL_RUNNER
 
 
 def _parse_decimal_amount(raw: Any) -> Decimal | None:
-    """Parse a finite non-boolean numeric amount into Decimal, or return None."""
-    if raw is None or isinstance(raw, bool):
-        return None
-    if not isinstance(raw, int | float | str | Decimal):
-        return None
-    try:
-        dec = Decimal(str(raw))
-    except InvalidOperation:
-        return None
-    if not dec.is_finite() or dec < Decimal("0"):
-        return None
-    return dec
+    """Parse a strictly positive finite non-boolean numeric amount into Decimal, or None."""
+    amount, _ = parse_positive_decimal_amount(raw)
+    return amount
 
 
 class ContextualSequenceAnalyzer:
@@ -28,6 +25,11 @@ class ContextualSequenceAnalyzer:
 
     def evaluate(self, context: PolicyContext, config: dict[str, Any]) -> EvaluationResult:
         """Analyze ordered call history alongside the current event."""
+        try:
+            validate_policy_config(config)
+        except PolicyConfigValidationError as exc:
+            return invalid_policy_config_result(exc)
+
         findings: list[RuleFinding] = []
         findings.extend(self._check_verification_before_sensitive_tool(context, config))
         findings.extend(self._check_repeated_probing(context, config))

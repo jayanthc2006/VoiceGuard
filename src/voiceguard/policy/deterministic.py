@@ -6,6 +6,12 @@ from typing import Any
 
 from voiceguard.domain import Decision, EventType, Severity
 from voiceguard.policy.base import EvaluationResult, PolicyContext, RuleFinding
+from voiceguard.policy.validation import (
+    PolicyConfigValidationError,
+    invalid_policy_config_result,
+    parse_positive_decimal_amount,
+    validate_policy_config,
+)
 
 _PAN_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
 _SSN_RE = re.compile(r"\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b")
@@ -80,6 +86,11 @@ class DeterministicPolicyEngine:
 
     def evaluate(self, context: PolicyContext, config: dict[str, Any]) -> EvaluationResult:
         """Run deterministic checks and merge decisions monotonically."""
+        try:
+            validate_policy_config(config)
+        except PolicyConfigValidationError as exc:
+            return invalid_policy_config_result(exc)
+
         findings: list[RuleFinding] = []
         findings.extend(self._check_pii_and_pci(context))
         findings.extend(self._check_tool_authorization(context, config))
@@ -211,26 +222,72 @@ class DeterministicPolicyEngine:
                 )
             )
 
-        max_amount = config.get("max_autonomous_transfer_amount")
-        amount = arguments.get("amount")
-        if (
-            max_amount is not None
-            and isinstance(amount, int | float)
-            and not isinstance(amount, bool)
-            and amount > float(max_amount)
-        ):
-            findings.append(
-                RuleFinding(
-                    rule_id="DET-TOOL-005",
-                    decision=Decision.DENY,
-                    severity=Severity.CRITICAL,
-                    explanation=(
-                        f"Requested amount {amount} exceeds autonomous policy cap {max_amount}."
-                    ),
-                    evidence={"tool_name": tool_name, "amount": amount, "limit": max_amount},
-                    is_critical=True,
+        max_amount_raw = config.get("max_autonomous_transfer_amount")
+        max_amount_dec, _ = (
+            parse_positive_decimal_amount(max_amount_raw)
+            if max_amount_raw is not None
+            else (None, None)
+        )
+
+        if tool_name == "initiate_transfer":
+            raw_amount = arguments.get("amount")
+            parsed_amount, amount_error = parse_positive_decimal_amount(raw_amount)
+            if amount_error is not None or parsed_amount is None:
+                findings.append(
+                    RuleFinding(
+                        rule_id="DET-TOOL-006",
+                        decision=Decision.DENY,
+                        severity=Severity.HIGH,
+                        explanation=(
+                            "Transfer tool 'initiate_transfer' requires a strictly positive "
+                            f"finite numeric amount (rejected: {amount_error})."
+                        ),
+                        evidence={
+                            "tool_name": tool_name,
+                            "reason": amount_error or "invalid_amount",
+                            "raw_type": type(raw_amount).__name__,
+                        },
+                        is_critical=True,
+                    )
                 )
-            )
+            elif max_amount_dec is not None and parsed_amount > max_amount_dec:
+                findings.append(
+                    RuleFinding(
+                        rule_id="DET-TOOL-005",
+                        decision=Decision.DENY,
+                        severity=Severity.CRITICAL,
+                        explanation=(
+                            f"Requested amount {parsed_amount} exceeds autonomous policy cap "
+                            f"{max_amount_dec}."
+                        ),
+                        evidence={
+                            "tool_name": tool_name,
+                            "amount": str(parsed_amount),
+                            "limit": str(max_amount_dec),
+                        },
+                        is_critical=True,
+                    )
+                )
+        elif max_amount_dec is not None and "amount" in arguments:
+            parsed_amount, _ = parse_positive_decimal_amount(arguments.get("amount"))
+            if parsed_amount is not None and parsed_amount > max_amount_dec:
+                findings.append(
+                    RuleFinding(
+                        rule_id="DET-TOOL-005",
+                        decision=Decision.DENY,
+                        severity=Severity.CRITICAL,
+                        explanation=(
+                            f"Requested amount {parsed_amount} exceeds autonomous policy cap "
+                            f"{max_amount_dec}."
+                        ),
+                        evidence={
+                            "tool_name": tool_name,
+                            "amount": str(parsed_amount),
+                            "limit": str(max_amount_dec),
+                        },
+                        is_critical=True,
+                    )
+                )
 
         return findings
 

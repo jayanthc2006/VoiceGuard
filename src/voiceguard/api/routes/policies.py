@@ -1,5 +1,7 @@
 """Policy evaluation and policy version listing endpoints."""
 
+from typing import Any
+
 from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -22,6 +24,19 @@ from voiceguard.schemas.policies import (
 router = APIRouter(prefix="/api/v1/policies", tags=["policies"])
 
 
+def _sanitize_untrusted_history(
+    history: list[dict[str, Any]],
+) -> tuple[dict[str, Any], ...]:
+    """Strip client-supplied provenance so stateless history never asserts trust."""
+    sanitized: list[dict[str, Any]] = []
+    for item in history:
+        cleaned = dict(item)
+        cleaned["producer_id"] = None
+        cleaned["producer_authenticated"] = False
+        sanitized.append(cleaned)
+    return tuple(sanitized)
+
+
 @router.post("/evaluate", response_model=PolicyEvaluateResponse)
 def evaluate_policy(
     request: PolicyEvaluateRequest,
@@ -29,7 +44,16 @@ def evaluate_policy(
     settings: Settings = Depends(get_app_settings),
     coordinator: FailClosedPolicyCoordinator = Depends(get_policy_coordinator),
 ) -> PolicyEvaluateResponse:
-    """Evaluate an ad-hoc event context against a specified or active policy version."""
+    """Statelessly evaluate an ad-hoc event context against a registered policy version.
+
+    Trust boundary:
+    - This public endpoint is strictly stateless and NEVER loads persisted `CallSession`
+      or `CallEvent` history from the database.
+    - Caller-supplied `history` is always treated as untrusted (`producer_id=None`,
+      `producer_authenticated=False`), so an unauthenticated caller can never reuse an
+      existing call ID or fabricate verification provenance to obtain ALLOW on sensitive
+      operations.
+    """
     policy = resolve_policy_version(session, settings, requested_version=request.policy_version)
     context = PolicyContext(
         external_call_id=request.external_call_id,
@@ -37,7 +61,7 @@ def evaluate_policy(
         event_type=request.event_type,
         actor=request.actor,
         payload=request.payload,
-        history=tuple(request.history),
+        history=_sanitize_untrusted_history(request.history),
     )
     result = coordinator.evaluate(context, policy)
 
