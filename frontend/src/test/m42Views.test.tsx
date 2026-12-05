@@ -148,6 +148,16 @@ function makeApi(overrides: Partial<VoiceGuardApiClient> = {}): VoiceGuardApiCli
       },
     }),
     getMetrics: vi.fn().mockResolvedValue(sampleMetrics),
+    listWorkers: vi.fn().mockResolvedValue({
+      workers: [],
+      total_workers: 0,
+      active_workers: 0,
+      stale_workers: 0,
+      stopped_workers: 0,
+      stale_threshold_seconds: 15,
+      audit_mode: "async",
+      observed_at: "2026-12-05T10:00:00Z",
+    }),
     ingestEvent: vi.fn(),
     listCalls: vi.fn().mockResolvedValue(sampleCallsPage1),
     getCallAudit: vi.fn().mockResolvedValue(sampleAudit),
@@ -247,6 +257,61 @@ describe("M4.2 Dashboard, Call Audit Explorer & Policy Registry", () => {
       { page: 1, page_size: 1, decision: "DENY" },
       expect.anything()
     );
+  });
+
+  it("shows idle throughput state and precise small nonzero percentages on Dashboard", async () => {
+    const api = makeApi({
+      getMetrics: vi.fn().mockResolvedValue({
+        ...sampleMetrics,
+        total_events: 146523,
+        evaluated_events: 146473,
+        pending_queue_depth: 50,
+        processing_events: 0,
+        failed_events: 0,
+        dead_letter_events: 0,
+        throughput_events_per_sec: 0,
+        active_workers: 2,
+      }),
+    });
+
+    render(
+      <AppRuntimeProvider api={api} config={testConfig}>
+        <MemoryRouter initialEntries={["/dashboard"]}>
+          <AppRoutes />
+        </MemoryRouter>
+      </AppRuntimeProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("146,523")).toBeInTheDocument();
+    });
+    expect(screen.getByText("Idle · 2 active workers")).toBeInTheDocument();
+    // 50 / 146,523 = 0.0341% -> must display 0.03%, never rounded down to 0.0%
+    expect(screen.getByText("50 events (0.03%)")).toBeInTheDocument();
+  });
+
+  it("renders 0.0005 throughput as <0.01 ev/s and never 0.00 ev/s on Dashboard", async () => {
+    const api = makeApi({
+      getMetrics: vi.fn().mockResolvedValue({
+        ...sampleMetrics,
+        throughput_events_per_sec: 0.0005,
+        processing_events: 0,
+        active_workers: 2,
+      }),
+    });
+
+    render(
+      <AppRuntimeProvider api={api} config={testConfig}>
+        <MemoryRouter initialEntries={["/dashboard"]}>
+          <AppRoutes />
+        </MemoryRouter>
+      </AppRuntimeProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("<0.01 ev/s")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("0.00 ev/s")).not.toBeInTheDocument();
   });
 
   it("supports search, filters, pagination, and clicking into Call Audit Detail", async () => {

@@ -63,8 +63,8 @@ export function WorkspaceOverviewPage() {
 
   return (
     <PageContainer
-      title="VoiceGuard Foundation Workspace"
-      description="M4.1 establishes the React + TypeScript application shell, centralized FastAPI client, and typed backend contracts. Dashboard analytics, call audit exploration, and worker monitoring follow in M4.2 and M4.3."
+      title="System Status"
+      description="Live backend connectivity, readiness diagnostics, and technical runtime configuration."
       actions={
         <button
           type="button"
@@ -73,13 +73,13 @@ export function WorkspaceOverviewPage() {
           disabled={probe.isLoading}
         >
           <RefreshCw size={14} aria-hidden="true" />
-          Check Backend Connectivity
+          Check Connectivity
         </button>
       }
     >
       <Card
         title="Backend Connectivity & Readiness"
-        subtitle="Live probe against GET /health and GET /ready"
+        subtitle="Live probe against API liveness and readiness endpoints"
         headerAction={renderReadinessBadge()}
       >
         {probe.isLoading && (
@@ -152,93 +152,106 @@ export function WorkspaceOverviewPage() {
         )}
       </Card>
 
-      <div className="vg-grid-2">
-        <Card
-          title="Runtime Configuration"
-          subtitle="Loaded from Vite environment variables (no hardcoded production URLs)"
+      <details className="vg-collapsible">
+        <summary className="vg-collapsible-summary">
+          <span>Technical Details</span>
+          <span className="vg-inline-note">
+            Runtime configuration, API contracts ({INTEGRATED_API_ENDPOINTS.length}),
+            and capability notes
+          </span>
+        </summary>
+        <div
+          className="vg-collapsible-body"
+          style={{ display: "flex", flexDirection: "column", gap: 16 }}
         >
-          <dl className="vg-kv-list">
-            <div className="vg-kv-item">
-              <dt className="vg-kv-label">VITE_API_BASE_URL</dt>
-              <dd className="vg-kv-value vg-mono">
-                {config.apiBaseUrl || "(same-origin relative)"}
-              </dd>
-            </div>
-            <div className="vg-kv-item">
-              <dt className="vg-kv-label">VITE_APP_ENV</dt>
-              <dd className="vg-kv-value vg-mono">{config.appEnv}</dd>
-            </div>
-            <div className="vg-kv-item">
-              <dt className="vg-kv-label">VITE_API_TIMEOUT_MS</dt>
-              <dd className="vg-kv-value vg-mono">{config.apiTimeoutMs} ms</dd>
-            </div>
-            <div className="vg-kv-item">
-              <dt className="vg-kv-label">Backend Auth</dt>
-              <dd className="vg-kv-value">None configured on API</dd>
-            </div>
-          </dl>
-        </Card>
+          <div className="vg-grid-2">
+            <Card
+              title="Runtime Configuration"
+              subtitle="Loaded from Vite environment variables"
+            >
+              <dl className="vg-kv-list">
+                <div className="vg-kv-item">
+                  <dt className="vg-kv-label">API Base URL</dt>
+                  <dd className="vg-kv-value vg-mono">
+                    {config.apiBaseUrl || "(same-origin relative)"}
+                  </dd>
+                </div>
+                <div className="vg-kv-item">
+                  <dt className="vg-kv-label">Environment</dt>
+                  <dd className="vg-kv-value vg-mono">{config.appEnv}</dd>
+                </div>
+                <div className="vg-kv-item">
+                  <dt className="vg-kv-label">Request Timeout</dt>
+                  <dd className="vg-kv-value vg-mono">
+                    {config.apiTimeoutMs} ms
+                  </dd>
+                </div>
+                <div className="vg-kv-item">
+                  <dt className="vg-kv-label">Backend Auth</dt>
+                  <dd className="vg-kv-value">None configured on API</dd>
+                </div>
+              </dl>
+            </Card>
 
-        <Card
-          title="Documented Backend API Gaps"
-          subtitle="Endpoints not yet implemented on FastAPI (never mocked in production)"
-        >
-          <ul style={{ margin: 0, paddingLeft: 18, color: "var(--vg-text-secondary)" }}>
-            <li style={{ marginBottom: 8 }}>
-              <code className="vg-mono">GET /api/v1/workers</code> — No
-              per-worker heartbeat breakdown endpoint exists yet; only aggregate{" "}
-              <code className="vg-mono">active_workers</code> is exposed.
-            </li>
-            <li style={{ marginBottom: 8 }}>
-              <strong>Historical time-series metrics</strong> —{" "}
-              <code className="vg-mono">GET /api/v1/metrics</code> provides
-              point-in-time operational stats only (no time-bucketed history).
-            </li>
-            <li>
-              <strong>Authentication / RBAC</strong> — No auth middleware is
-              active on FastAPI; frontend client avoids fabricated auth headers.
-            </li>
-          </ul>
-        </Card>
-      </div>
+            <Card
+              title="Technical Capability Notes"
+              subtitle="Intentional backend boundaries reflected truthfully in the UI"
+            >
+              <ul
+                style={{
+                  margin: 0,
+                  paddingLeft: 18,
+                  color: "var(--vg-text-secondary)",
+                }}
+              >
+                <li style={{ marginBottom: 8 }}>
+                  <strong>Point-in-time metrics</strong> —{" "}
+                  <code className="vg-mono">GET /api/v1/metrics</code> returns
+                  current operational counters and percentiles without
+                  time-bucketed history.
+                </li>
+                <li>
+                  <strong>Authentication / RBAC</strong> — No authentication
+                  middleware is active on the API; the client sends no
+                  fabricated auth headers.
+                </li>
+              </ul>
+            </Card>
+          </div>
 
-      <Card
-        title="Integrated FastAPI Contracts"
-        subtitle="All 9 real backend endpoints typed in src/api/voiceguardApi.ts"
-      >
-        <div className="vg-table-wrap">
-          <table className="vg-table">
-            <thead>
-              <tr>
-                <th>Method</th>
-                <th>Endpoint</th>
-                <th>Description</th>
-                <th>UI Scope</th>
-              </tr>
-            </thead>
-            <tbody>
-              {INTEGRATED_API_ENDPOINTS.map((ep) => (
-                <tr key={`${ep.method}-${ep.path}`}>
-                  <td>
-                    <StatusBadge tone={ep.method === "GET" ? "info" : "neutral"}>
-                      {ep.method}
-                    </StatusBadge>
-                  </td>
-                  <td className="vg-mono">{ep.path}</td>
-                  <td>{ep.summary}</td>
-                  <td>
-                    <StatusBadge
-                      tone={ep.milestone === "M4.1" ? "success" : "neutral"}
-                    >
-                      {ep.milestone}
-                    </StatusBadge>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <Card
+            title="Integrated API Contracts"
+            subtitle={`All ${INTEGRATED_API_ENDPOINTS.length} live FastAPI endpoints consumed by the console`}
+          >
+            <div className="vg-table-wrap">
+              <table className="vg-table">
+                <thead>
+                  <tr>
+                    <th>Method</th>
+                    <th>Endpoint</th>
+                    <th>Description</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {INTEGRATED_API_ENDPOINTS.map((ep) => (
+                    <tr key={`${ep.method}-${ep.path}`}>
+                      <td>
+                        <StatusBadge
+                          tone={ep.method === "GET" ? "info" : "neutral"}
+                        >
+                          {ep.method}
+                        </StatusBadge>
+                      </td>
+                      <td className="vg-mono">{ep.path}</td>
+                      <td>{ep.summary}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
         </div>
-      </Card>
+      </details>
     </PageContainer>
   );
 }

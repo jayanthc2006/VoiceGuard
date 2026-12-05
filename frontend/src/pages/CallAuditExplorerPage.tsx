@@ -93,7 +93,7 @@ export function CallAuditExplorerPage() {
   return (
     <PageContainer
       title="Call Audit Explorer"
-      description="Server-side paginated call sessions from GET /api/v1/calls. Select any call to inspect its single-snapshot audit timeline and policy findings."
+      description="Search, filter, and inspect call sessions, ordered event timelines, and policy findings."
       actions={
         <button
           type="button"
@@ -257,9 +257,18 @@ export function CallAuditExplorerPage() {
                           className="vg-mono"
                           style={{ color: "var(--vg-accent-text)", fontWeight: 600 }}
                         >
-                          {call.external_call_id}
+                          <span
+                            className="vg-id-truncate"
+                            title={call.external_call_id}
+                          >
+                            {call.external_call_id}
+                          </span>
                         </td>
-                        <td className="vg-mono">{call.agent_id}</td>
+                        <td className="vg-mono">
+                          <span className="vg-id-truncate" title={call.agent_id}>
+                            {call.agent_id}
+                          </span>
+                        </td>
                         <td>
                           <StatusBadge
                             tone={call.status === "ENDED" ? "neutral" : "info"}

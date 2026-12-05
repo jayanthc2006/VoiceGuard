@@ -20,9 +20,9 @@ import type {
 } from "../types/api";
 import {
   formatCount,
+  formatEvaluationThroughput,
   formatMs,
   formatPercent,
-  formatRate,
   formatTimestamp,
 } from "../utils/format";
 
@@ -74,10 +74,10 @@ export function DashboardPage() {
 
   return (
     <PageContainer
-      title="Safety & Throughput Dashboard"
-      description="Live operational snapshot sourced directly from GET /api/v1/metrics, GET /ready, and GET /api/v1/calls. No fabricated metrics or unsupported time-series are displayed."
+      title="Safety Overview"
+      description="Live call-session safety decisions, event processing queue, and evaluation latency."
       actions={
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <div className="vg-action-group">
           {lastRefreshed && (
             <span className="vg-inline-note vg-mono">
               Refreshed: {formatTimestamp(lastRefreshed)}
@@ -114,17 +114,23 @@ export function DashboardPage() {
         </Card>
       )}
 
-      {query.data && (
+      {query.data && (() => {
+        const throughputDisplay = formatEvaluationThroughput(
+          query.data.metrics.throughput_events_per_sec,
+          query.data.metrics.processing_events,
+          query.data.metrics.active_workers
+        );
+        return (
         <>
           <div className="vg-kpi-grid" aria-label="Core operational metrics">
-            <div className="vg-kpi-card">
+            <div className="vg-kpi-card vg-kpi-card--accent">
               <span className="vg-kpi-label">Total Calls</span>
               <span className="vg-kpi-value">
                 {formatCount(query.data.recentCalls.total)}
               </span>
               <span className="vg-kpi-sub">Persisted call sessions</span>
             </div>
-            <div className="vg-kpi-card">
+            <div className="vg-kpi-card vg-kpi-card--info">
               <span className="vg-kpi-label">Total Events</span>
               <span className="vg-kpi-value">
                 {formatCount(query.data.metrics.total_events)}
@@ -133,7 +139,13 @@ export function DashboardPage() {
                 {formatCount(query.data.metrics.evaluated_events)} evaluated
               </span>
             </div>
-            <div className="vg-kpi-card">
+            <div
+              className={`vg-kpi-card ${
+                query.data.metrics.pending_queue_depth > 0
+                  ? "vg-kpi-card--warning"
+                  : "vg-kpi-card--success"
+              }`}
+            >
               <span className="vg-kpi-label">Pending Queue Depth</span>
               <span className="vg-kpi-value">
                 {formatCount(query.data.metrics.pending_queue_depth)}
@@ -142,7 +154,14 @@ export function DashboardPage() {
                 {formatCount(query.data.metrics.processing_events)} processing
               </span>
             </div>
-            <div className="vg-kpi-card">
+            <div
+              className={`vg-kpi-card ${
+                query.data.metrics.failed_events > 0 ||
+                query.data.metrics.dead_letter_events > 0
+                  ? "vg-kpi-card--danger"
+                  : "vg-kpi-card--success"
+              }`}
+            >
               <span className="vg-kpi-label">Failed / Dead-Letter</span>
               <span className="vg-kpi-value">
                 {formatCount(query.data.metrics.failed_events)} /{" "}
@@ -153,14 +172,15 @@ export function DashboardPage() {
                 retries
               </span>
             </div>
-            <div className="vg-kpi-card">
+            <div className="vg-kpi-card vg-kpi-card--accent">
               <span className="vg-kpi-label">Eval Throughput</span>
-              <span className="vg-kpi-value">
-                {formatRate(query.data.metrics.throughput_events_per_sec)}
+              <span
+                className="vg-kpi-value"
+                style={throughputDisplay.isIdle ? { fontSize: 17 } : undefined}
+              >
+                {throughputDisplay.primary}
               </span>
-              <span className="vg-kpi-sub">
-                {formatCount(query.data.metrics.active_workers)} active workers
-              </span>
+              <span className="vg-kpi-sub">{throughputDisplay.secondary}</span>
             </div>
           </div>
 
@@ -237,7 +257,7 @@ export function DashboardPage() {
           <div className="vg-grid-2">
             <Card
               title="Policy Evaluation Latency & Quality"
-              subtitle="In-process AuditRun latency percentiles and labeled sample scores"
+              subtitle="Point-in-time backend metrics from available in-process evaluation observations (not historical time-series or SLA benchmarks)"
             >
               <dl className="vg-kv-list">
                 <div className="vg-kv-item">
@@ -279,6 +299,10 @@ export function DashboardPage() {
                   </dd>
                 </div>
               </dl>
+              <p className="vg-inline-note" style={{ marginTop: 12 }}>
+                Percentiles reflect current available backend observations and may
+                be identical when the active observation set is small.
+              </p>
             </Card>
 
             <Card
@@ -369,6 +393,8 @@ export function DashboardPage() {
                         <td className="vg-mono">
                           <Link
                             to={`/audit/${encodeURIComponent(call.external_call_id)}`}
+                            className="vg-id-truncate"
+                            title={call.external_call_id}
                             style={{ color: "var(--vg-accent-text)", fontWeight: 600 }}
                           >
                             {call.external_call_id}
@@ -398,7 +424,8 @@ export function DashboardPage() {
             )}
           </Card>
         </>
-      )}
+        );
+      })()}
     </PageContainer>
   );
 }

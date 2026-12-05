@@ -1,5 +1,5 @@
 /**
- * Centralized, typed VoiceGuard API client covering all 9 real FastAPI endpoints.
+ * Centralized, typed VoiceGuard API client covering all 11 real FastAPI endpoints.
  * No invented endpoints or fabricated payloads.
  */
 
@@ -18,6 +18,7 @@ import type {
   ReadinessResponse,
   ReconcileResponse,
   RetryFailedEventsResponse,
+  WorkerListResponse,
 } from "../types/api";
 import { HttpClient, type HttpResponse } from "./httpClient";
 
@@ -31,6 +32,7 @@ export interface VoiceGuardApiClient {
   getHealth(signal?: AbortSignal): Promise<HealthResponse>;
   getReady(signal?: AbortSignal): Promise<ReadinessResult>;
   getMetrics(signal?: AbortSignal): Promise<ObservabilityMetricsResponse>;
+  listWorkers(signal?: AbortSignal): Promise<WorkerListResponse>;
   ingestEvent(
     request: EventIngestRequest,
     signal?: AbortSignal
@@ -84,6 +86,13 @@ export function createVoiceGuardApi(http: HttpClient): VoiceGuardApiClient {
         "/api/v1/metrics",
         { signal }
       );
+      return res.data;
+    },
+
+    async listWorkers(signal?: AbortSignal): Promise<WorkerListResponse> {
+      const res = await http.request<WorkerListResponse>("/api/v1/workers", {
+        signal,
+      });
       return res.data;
     },
 
@@ -195,6 +204,12 @@ export const INTEGRATED_API_ENDPOINTS: readonly ApiEndpointDescriptor[] = [
     path: "/api/v1/metrics",
     summary: "Throughput, latency percentiles, queue depth, and quality metrics",
     milestone: "M4.2",
+  },
+  {
+    method: "GET",
+    path: "/api/v1/workers",
+    summary: "Per-worker heartbeat liveness, age, and staleness status",
+    milestone: "M4.3",
   },
   {
     method: "GET",

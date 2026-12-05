@@ -70,6 +70,39 @@ export interface ObservabilityMetricsResponse {
   recall: number | null;
 }
 
+export type WorkerHealthStatus =
+  | "HEALTHY"
+  | "STALE"
+  | "STARTING"
+  | "STOPPING"
+  | "STOPPED";
+
+/** GET /api/v1/workers item */
+export interface WorkerHeartbeatItem {
+  worker_id: string;
+  status: string;
+  health_status: WorkerHealthStatus;
+  is_stale: boolean;
+  heartbeat_age_seconds: number;
+  started_at: string;
+  last_heartbeat_at: string;
+  processed_count: number;
+  failed_count: number;
+  last_error: string | null;
+}
+
+/** GET /api/v1/workers response */
+export interface WorkerListResponse {
+  workers: WorkerHeartbeatItem[];
+  total_workers: number;
+  active_workers: number;
+  stale_workers: number;
+  stopped_workers: number;
+  stale_threshold_seconds: number;
+  audit_mode: AuditMode | string;
+  observed_at: string;
+}
+
 /** Shared finding structure returned by ingestion and call audit endpoints */
 export interface FindingOut {
   id: string;

@@ -4,9 +4,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from sqlalchemy import event
+from sqlalchemy import event, select
 
 from voiceguard.config import Settings
+from voiceguard.db.models import CallSession
 from voiceguard.main import create_app
 
 
@@ -117,6 +118,22 @@ def test_list_calls_pagination_search_filters_ordering_and_no_n_plus_one(
             seq=0,
             occurred_at=now - timedelta(seconds=5),
         )
+
+        # Assign strictly ordered updated_at values so Windows clock granularity
+        # (~15ms) cannot produce timestamp ties with random UUIDv4 tie-breaking.
+        session_factory = client.app.state.session_factory  # type: ignore[union-attr]
+        with session_factory() as session:
+            for call_id, delta_s in (
+                ("call-alpha-001", 30),
+                ("call-beta-002", 10),
+                ("call-gamma-003", 5),
+            ):
+                cs = session.scalar(
+                    select(CallSession).where(CallSession.external_call_id == call_id)
+                )
+                assert cs is not None
+                cs.updated_at = now - timedelta(seconds=delta_s)
+            session.commit()
 
         # Pagination + deterministic newest-first order + zero N+1 query count check
         engine = client.app.state.engine  # type: ignore[union-attr]

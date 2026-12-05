@@ -1,5 +1,5 @@
 import type { BadgeTone } from "./StatusBadge";
-import { formatCount } from "../../utils/format";
+import { formatCount, formatSharePercent } from "../../utils/format";
 
 export interface DistributionSegment {
   readonly label: string;
@@ -30,6 +30,7 @@ export function DistributionBarList({
     <div className="vg-bar-list">
       {segments.map((seg) => {
         const pct = total > 0 ? Math.min(100, (seg.count / total) * 100) : 0;
+        const pctText = formatSharePercent(seg.count, total);
         const unitLabel =
           unitSingular && unitPlural
             ? ` ${seg.count === 1 ? unitSingular : unitPlural}`
@@ -37,10 +38,10 @@ export function DistributionBarList({
         return (
           <div className="vg-bar-row" key={seg.label}>
             <div className="vg-bar-meta">
-              <span>{seg.label}</span>
-              <span className="vg-mono">
+              <span className="vg-bar-label">{seg.label}</span>
+              <span className="vg-mono vg-bar-count">
                 {formatCount(seg.count)}
-                {unitLabel} ({pct.toFixed(1)}%)
+                {unitLabel} ({pctText})
               </span>
             </div>
             <div
@@ -53,7 +54,10 @@ export function DistributionBarList({
             >
               <div
                 className={`vg-bar-fill vg-bar-fill--${seg.tone}`}
-                style={{ width: `${pct}%` }}
+                style={{
+                  width: `${pct}%`,
+                  minWidth: seg.count > 0 ? "3px" : undefined,
+                }}
               />
             </div>
           </div>

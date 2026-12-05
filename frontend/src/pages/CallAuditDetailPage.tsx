@@ -40,9 +40,9 @@ export function CallAuditDetailPage() {
   return (
     <PageContainer
       title={`Call Audit: ${decodedId}`}
-      description="Single-snapshot audit trace from GET /api/v1/calls/{external_call_id}/audit showing ordered events, applied policy findings, and monotonic decisions."
+      description="Single-snapshot audit trace showing ordered conversation events, policy findings, and monotonic call decision."
       actions={
-        <div style={{ display: "flex", gap: 8 }}>
+        <div className="vg-action-group">
           <Link to="/audit" className="vg-btn">
             <ArrowLeft size={14} aria-hidden="true" />
             Back to Explorer
