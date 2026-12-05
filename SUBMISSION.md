@@ -3,7 +3,7 @@
 - **Candidate:** Jayanth Chinthala
 - **Institution & Roll Identifier:** Vellore Institute of Technology, Vellore | 23BCE2005
 - **GitHub Repository:** https://github.com/jayanthc2006/VoiceGuard
-- **Target Commit Hash:** e211158e0d97ac9b59bbce3f3604842c9adf6b30
+- **Target Commit Hash:** a0023bd508a4a7c334c4acc867dc354fd717b3e5
 
 ## 1. Problem Definition
 
